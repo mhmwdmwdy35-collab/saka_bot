@@ -1,0 +1,71 @@
+const fs = require('fs');
+const path = require('path');
+
+module.exports = {
+  command: 'شرح',
+  description: 'عرض جميع أوامر البوت بأسلوب فاخر ومرتب',
+  async execute(sock, msg, args) {
+    try {
+      const pluginsDir = path.join(__dirname);
+      const files = fs.readdirSync(pluginsDir).filter(file => file.endsWith('.js'));
+
+      // أقسام البوت منظمة بعناية لعدم إزعاج العين
+      const categories = {
+        '⚡ الأوامر العامة': [],
+        '🛡️ أوامر الإدارة': [],
+        '🎮 الترفيه والالعاب': [],
+        '📦 الخدمات الأخرى': []
+      };
+
+      for (const file of files) {
+        try {
+          const fullPath = path.join(pluginsDir, file);
+          delete require.cache[require.resolve(fullPath)];
+          
+          const plugin = require(fullPath);
+
+          if (plugin.command && plugin.description) {
+            const cmds = Array.isArray(plugin.command) ? plugin.command[0] : plugin.command;
+            // تصميم سطر الأوامر بشكل ناعم وواضح
+            const textFormatted = `│ 🔹 .${cmds}\n│    └ ${plugin.description}`;
+
+            if (['ban', 'kick', 'mute', 'promote', 'demote', 'طرد', 'حظر'].includes(cmds)) {
+              categories['🛡️ أوامر الإدارة'].push(textFormatted);
+            } else if (['لعبة', 'تحديث', 'تسلية', 'roll', 'العاب'].includes(cmds)) {
+              categories['🎮 الترفيه والالعاب'].push(textFormatted);
+            } else if (['شرح', 'اوامر', 'help', 'menu'].includes(cmds)) {
+              categories['⚡ الأوامر العامة'].push(textFormatted);
+            } else {
+              categories['📦 الخدمات الأخرى'].push(textFormatted);
+            }
+          }
+        } catch (e) {
+          console.error(`خطأ في قراءة الملف ${file}:`, e.message);
+        }
+      }
+
+      // بناء تصميم رسالة شيك وخرافي يحمل بصمة SAKA
+      let helpText = '┌───────────────◆\n';
+      helpText += '│  ⚡ *SAKA BOT* - الأوامر\n';
+      helpText += '└───────────────◆\n\n';
+      
+      helpText += `مرحباً بك، إليك قائمة الأوامر المتاحة:\n\n`;
+
+      for (const [category, cmdsList] of Object.entries(categories)) {
+        if (cmdsList.length > 0) {
+          helpText += `┌─『 *${category}* 』\n`;
+          helpText += cmdsList.join('\n') + '\n';
+          helpText += `└───────────────◆\n\n`;
+        }
+      }
+
+      helpText += '💡 *ملاحظة:* اكتب النقطة (.) قبل الأمر للتنفيذ.\n';
+      helpText += '✨ *SAKA - الأقوى والأفضل*';
+
+      await sock.sendMessage(msg.key.remoteJid, { text: helpText }, { quoted: msg });
+    } catch (err) {
+      console.error('خطأ في تنفيذ أمر الشرح:', err);
+      await sock.sendMessage(msg.key.remoteJid, { text: '❌ حصل خطأ أثناء جلب الأوامر.' }, { quoted: msg });
+    }
+  }
+};

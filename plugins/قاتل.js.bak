@@ -1,0 +1,46 @@
+module.exports = {
+  command: "قاتل",
+  async execute(sock, m) {
+    const chatId = m.key.remoteJid;
+    const text = (m.message?.conversation || m.message?.extendedTextMessage?.text || "").toLowerCase();
+    
+    global.killerGame = global.killerGame || {};
+    if (!global.killerGame[chatId]) global.killerGame[chatId] = { players: [], roles: {}, stage: 'lobby' };
+    const g = global.killerGame[chatId];
+
+    // 1. انضمام
+    if (text.includes("انضمام")) {
+      if (!g.players.includes(m.key.participant || m.key.remoteJid)) {
+        g.players.push(m.key.participant || m.key.remoteJid);
+        return sock.sendMessage(chatId, { text: `✅ *تم الانضمام! (${g.players.length} لاعبين)*` });
+      }
+    }
+
+    // 2. بدء اللعبة (توزيع الأدوار الذكي)
+    if (text.includes("ابدا")) {
+      if (g.players.length < 4) return sock.sendMessage(chatId, { text: "❌ لازم 4 لاعبين على الأقل!" });
+      g.stage = 'playing';
+      const roles = ["🔪 القاتل", "🛡️ الشرطي", "💉 الطبيب", "👤 مواطن", "👤 مواطن"];
+      g.players.forEach((p, i) => {
+        g.roles[p] = roles[i % roles.length];
+        sock.sendMessage(p, { text: `🎭 *دورك:* ${g.roles[p]} \n✨ *من الملك skamoto*` }).catch(() => {});
+      });
+      return sock.sendMessage(chatId, { text: "🕵️‍♂️ *بدأت اللعبة! تم توزيع الأدوار. البوت هيدير النقاش الآن...*" });
+    }
+
+    // 3. مدير النقاش (البوت يطرح أسئلة)
+    if (text.includes("نقاش")) {
+      const suspects = g.players.map(p => p.split('@')[0]);
+      const victim = suspects[Math.floor(Math.random() * suspects.length)];
+      return sock.sendMessage(chatId, { text: `🗣️ *النقاش بدأ:* يا جماعة، فيه حد اتمشى امبارح قدام ${victim} والكل شاكك فيه! مين القاتل؟ \n\n🗳️ *صوتوا بـ: .قاتل صوت [الاسم]*` });
+    }
+
+    // 4. التصويت والنتيجة
+    if (text.includes("نتائج")) {
+      return sock.sendMessage(chatId, { text: `⚖️ *بناءً على الأدلة، القاتل غالباً هو العضو الأكثر تصويتاً!* \n✨ *تستحق التهنيات من الملك skamoto*` });
+    }
+
+    // القائمة
+    await sock.sendMessage(chatId, { text: "🔪 *نظام القاتل المتطور (SKAMOTO BOT)*\n\n- .قاتل انضمام\n- .قاتل ابدا\n- .قاتل نقاش\n- .قاتل صوت [الاسم]\n- .قاتل نتائج" });
+  }
+};

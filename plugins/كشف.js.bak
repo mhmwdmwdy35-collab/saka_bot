@@ -1,0 +1,43 @@
+module.exports = {
+  command: "كشف",
+  async execute(sock, m) {
+    const chatId = m.key.remoteJid;
+    
+    // 1. تسجيل الرسالة (بكل قوتنا)
+    global.chatLogs = global.chatLogs || {};
+    if (!global.chatLogs[chatId]) global.chatLogs[chatId] = [];
+    
+    // هنجيب رقم المرسل بوضوح
+    const sender = m.key.participant || m.key.remoteJid;
+    const msgText = m.message?.conversation || m.message?.extendedTextMessage?.text || "";
+
+    // الشرط ده كان ممكن يكون بيمنع التسجيل، شلناه عشان يسجل كل حاجة
+    if (msgText.length > 0) {
+        global.chatLogs[chatId].push({ sender: sender, text: msgText });
+        if (global.chatLogs[chatId].length > 300) global.chatLogs[chatId].shift();
+    }
+
+    // 2. منطق الكشف
+    const quoted = m.message?.extendedTextMessage?.contextInfo;
+    const target = quoted?.participant || quoted?.remoteJid;
+
+    if (msgText.includes(".كشف")) {
+      if (!target) {
+        return sock.sendMessage(chatId, { text: "⚠️ *لازم ترد (Reply) على رسالة الشخص اللي عايز تكشفه.*" }, { quoted: m });
+      }
+
+      const logs = global.chatLogs[chatId].filter(msg => msg.sender === target);
+
+      if (logs.length === 0) {
+        return sock.sendMessage(chatId, { text: "⚠️ *للأسف، البوت مسجلش رسائل للشخص ده (اتأكد إن الرسالة اتبعتت بعد تشغيل البوت).* " }, { quoted: m });
+      }
+
+      let response = `🕵️‍♂️ *سجل رسائل العضو (أحدث 10):* \n\n`;
+      logs.slice(-10).forEach((msg, index) => {
+        response += `${index + 1}- ${msg.text}\n`;
+      });
+
+      return sock.sendMessage(chatId, { text: response + "\n『 𝐒𝐊𝐀𝐌𝐎𝐓𝐎 𝐁𝐎𝐓 』" }, { quoted: m });
+    }
+  }
+};
