@@ -46,13 +46,14 @@ function playSound(name) {
 
 async function startBot() {
     try {
-        console.clear();
+        // console.clear(); // تم تعطيله عشان ميمسحش كود الربط من الـ Logs
         console.log(asciiArt);
         console.log(chalk.red.bold('\nSAKA Bot is online!\n'));
 
         playSound('MILIO.mp3');
 
-        const sessionDir = path.join(__dirname, 'ملف_الاتصال');
+        // ✅ مسار الجلسة: من المتغير SESSION_DIR لو موجود (Railway Volume)، وإلا الفولدر العادي
+        const sessionDir = process.env.SESSION_DIR || path.join(__dirname, 'ملف_الاتصال');
         await fs.ensureDir(sessionDir);
 
         const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
@@ -84,7 +85,8 @@ async function startBot() {
             console.log(chalk.bold('\n[ SETUP ] Please enter your phone number to receive the pairing code:'));
             console.log(chalk.dim('          (Type "#" to cancel)\n'));
 
-            let phoneNumber = await question(chalk.bgHex('#FFD700').black(' Phone Number : '));
+            // ✅ الرقم: من المتغير PHONE_NUMBER لو موجود (Railway)، وإلا يسأل في الـ Terminal
+            let phoneNumber = process.env.PHONE_NUMBER || await question(chalk.bgHex('#FFD700').black(' Phone Number : '));
             if (phoneNumber.trim() === '#') process.exit();
 
             phoneNumber = phoneNumber.replace(/[^0-9]/g, '');
