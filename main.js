@@ -98,7 +98,11 @@ async function startBot() {
             try {
                 console.log(chalk.yellow('\n🔁 Fetching latest WhatsApp version...'));
                 sock.version = version;
-                const code = await sock.requestPairingCode(phoneNumber);
+
+                // ✅ انتظار 4 ثواني لحد ما الاتصال يجهز (حل خطأ 428) + كود ربط مخصص
+                await new Promise(r => setTimeout(r, 4000));
+                const code = await sock.requestPairingCode(phoneNumber, 'SAKABOT1');
+
                 console.log('\n────────── Pairing Information ──────────');
                 console.log(chalk.greenBright(`Pairing Code: ${code}`));
                 console.log(chalk.cyanBright(`Phone Number: ${phoneNumber}`));
