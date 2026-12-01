@@ -59,7 +59,20 @@ async function startBot() {
         await fs.ensureDir(sessionDir);
 
         const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
-        const { version } = await fetchLatestBaileysVersion();
+        let { version, isLatest } = await fetchLatestBaileysVersion();
+        console.log(`[ VERSION ] ${version.join('.')} | isLatest: ${isLatest}`);
+        if (!isLatest) {
+            try {
+                const res = await fetch('https://raw.githubusercontent.com/WhiskeySockets/Baileys/master/src/Defaults/baileys-version.json');
+                const data = await res.json();
+                if (Array.isArray(data.version)) {
+                    version = data.version;
+                    console.log(`[ VERSION ] updated manually to ${version.join('.')}`);
+                }
+            } catch (e) {
+                console.log('[ VERSION ] manual fetch failed:', e.message);
+            }
+        }
         const needsPairing = !state.creds.registered;
 
         // ✅ الرقم: من المتغير PHONE_NUMBER لو موجود (Railway)، وإلا يسأل في الـ Terminal
