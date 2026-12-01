@@ -26,6 +26,8 @@ const question = text => new Promise(resolve => {
     });
 });
 
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
 // ASCII Art SAKA باللون الأحمر
 const asciiArt = `
 ${chalk.red('███████╗ █████╗ ██╗  ██╗ █████╗ ')}
@@ -58,6 +60,23 @@ async function startBot() {
 
         const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
         const { version } = await fetchLatestBaileysVersion();
+        const needsPairing = !state.creds.registered;
+
+        // ✅ الرقم: من المتغير PHONE_NUMBER لو موجود (Railway)، وإلا يسأل في الـ Terminal
+        let phoneNumber = '';
+        if (needsPairing) {
+            console.log(chalk.bold('\n[ SETUP ] Please enter your phone number to receive the pairing code:'));
+            console.log(chalk.dim('          (Type "#" to cancel)\n'));
+
+            phoneNumber = process.env.PHONE_NUMBER || await question(chalk.bgHex('#FFD700').black(' Phone Number : '));
+            if (phoneNumber.trim() === '#') process.exit();
+
+            phoneNumber = phoneNumber.replace(/[^0-9]/g, '');
+            if (!phoneNumber.match(/^\d{10,15}$/)) {
+                console.log("\n[ ERROR ] Invalid phone number.\n");
+                process.exit(1);
+            }
+        }
 
         const sock = makeWASocket({
             version,
@@ -80,43 +99,35 @@ async function startBot() {
             }
         });
 
-        // ✅ طلب كود الربط بالطريقة الحديثة
-        if (!sock.authState.creds.registered) {
-            console.log(chalk.bold('\n[ SETUP ] Please enter your phone number to receive the pairing code:'));
-            console.log(chalk.dim('          (Type "#" to cancel)\n'));
-
-            // ✅ الرقم: من المتغير PHONE_NUMBER لو موجود (Railway)، وإلا يسأل في الـ Terminal
-            let phoneNumber = process.env.PHONE_NUMBER || await question(chalk.bgHex('#FFD700').black(' Phone Number : '));
-            if (phoneNumber.trim() === '#') process.exit();
-
-            phoneNumber = phoneNumber.replace(/[^0-9]/g, '');
-            if (!phoneNumber.match(/^\d{10,15}$/)) {
-                console.log("\n[ ERROR ] Invalid phone number.\n");
-                process.exit(1);
+        // ✅ طلب كود الربط: بعد ما الاتصال يجهز (إشارة qr)، مع إعادة محاولة
+        let pairingStarted = false;
+        async function requestPairing() {
+            for (let attempt = 1; attempt <= 3; attempt++) {
+                try {
+                    if (attempt > 1) await sleep(5000);
+                    const code = await sock.requestPairingCode(phoneNumber, 'SAKABOT1');
+                    console.log('\n────────── Pairing Information ──────────');
+                    console.log(chalk.greenBright(`Pairing Code: ${code}`));
+                    console.log(chalk.cyanBright(`Phone Number: ${phoneNumber}`));
+                    console.log('─────────────────────────────────────────\n');
+                    return;
+                } catch (error) {
+                    console.log(chalk.yellow(`\n[ WARN ] Pairing attempt ${attempt}/3 failed: ${error.message}\n`));
+                }
             }
-
-            try {
-                console.log(chalk.yellow('\n🔁 Fetching latest WhatsApp version...'));
-                sock.version = version;
-
-                // ✅ انتظار 4 ثواني لحد ما الاتصال يجهز (حل خطأ 428) + كود ربط مخصص
-                await new Promise(r => setTimeout(r, 4000));
-                const code = await sock.requestPairingCode(phoneNumber, 'SAKABOT1');
-
-                console.log('\n────────── Pairing Information ──────────');
-                console.log(chalk.greenBright(`Pairing Code: ${code}`));
-                console.log(chalk.cyanBright(`Phone Number: ${phoneNumber}`));
-                console.log('─────────────────────────────────────────\n');
-            } catch (error) {
-                console.log("\n[ ERROR ] Failed to get pairing code.\n");
-                console.error(error);
-                console.log(chalk.yellow('\n🧩 Trying QR method as backup...\n'));
-                sock.printQRInTerminal = true;
-            }
+            console.log(chalk.red('\n[ ERROR ] Failed to get pairing code after 3 attempts.\n'));
         }
 
         sock.ev.on('connection.update', async (update) => {
-            const { connection, lastDisconnect } = update;
+            const { connection, lastDisconnect, qr } = update;
+
+            // الاتصال جهز → اطلب الكود (مرة واحدة لكل اتصال)
+            if (qr && needsPairing && !pairingStarted) {
+                pairingStarted = true;
+                console.log(chalk.yellow('\n🔁 Connection ready, requesting pairing code...'));
+                await sleep(1500);
+                requestPairing();
+            }
 
             if (connection === 'connecting') {
                 logger.info('Connecting to WhatsApp...');
@@ -147,11 +158,14 @@ async function startBot() {
                 }
 
                 require('./handlers/handler').handleMessagesLoader();
+
+                // ✅ تشغيل رادار المحذوفات أول ما البوت يتصل
                 try {
                     require('./plugins/المحذوف').startListener(sock);
                 } catch (e) {
                     logger.error('فشل تشغيل رادار المحذوفات:', e.message);
                 }
+
                 listenToConsole(sock);
             }
 
@@ -175,7 +189,8 @@ async function startBot() {
                     process.exit(1);
                 } else {
                     logger.info('Reconnecting...');
-                    setTimeout(startBot, 3000);
+                    // لو لسه مربوطش، نستنى أكتر عشان واتساب مايرفضش الطلبات الكتيرة
+                    setTimeout(startBot, needsPairing ? 15000 : 3000);
                 }
             }
         });
