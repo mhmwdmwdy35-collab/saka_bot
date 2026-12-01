@@ -147,6 +147,11 @@ async function startBot() {
                 }
 
                 require('./handlers/handler').handleMessagesLoader();
+                try {
+                    require('./plugins/المحذوف').startListener(sock);
+                } catch (e) {
+                    logger.error('فشل تشغيل رادار المحذوفات:', e.message);
+                }
                 listenToConsole(sock);
             }
 

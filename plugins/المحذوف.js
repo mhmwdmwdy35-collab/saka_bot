@@ -1,243 +1,238 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { downloadContentFromMessage, jidDecode } = require('@whiskeysockets/baileys');
-const { eliteNumbers } = require('../haykala/elite.js');
+const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
+const { isElite } = require('../haykala/elite');
 
-const dataDir = path.join(__dirname, '..', 'data');
+// لو DELETED_DIR موجود (Railway Volume) الداتا بتتحفظ فيه، وإلا في فولدر data
+const dataDir = process.env.DELETED_DIR || path.join(__dirname, '..', 'data');
 const mediaCacheDir = path.join(dataDir, 'media_cache');
 const deletedFile = path.join(dataDir, 'deletedMessages.json');
 const liveCacheFile = path.join(dataDir, 'liveCache.json');
 
-try {
-    if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
-    if (!fs.existsSync(mediaCacheDir)) fs.mkdirSync(mediaCacheDir, { recursive: true });
-    if (!fs.existsSync(deletedFile)) fs.writeFileSync(deletedFile, JSON.stringify({}, null, 2), 'utf8');
-    if (!fs.existsSync(liveCacheFile)) fs.writeFileSync(liveCacheFile, JSON.stringify({}, null, 2), 'utf8');
-} catch (e) {}
+const WRAPPERS = ['ephemeralMessage', 'viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension', 'documentWithCaptionMessage'];
+const MAX_MEDIA_BYTES = 30 * 1024 * 1024;
+const MAX_LIVE = 1500;
 
-class EliteQueue {
-    constructor() {
-        this.tail = Promise.resolve();
-    }
-    enqueue(task) {
-        this.tail = this.tail.then(() => task()).catch(() => {});
-        return this.tail;
-    }
-}
-const dbQueue = new EliteQueue();
+try { fs.mkdirSync(mediaCacheDir, { recursive: true }); } catch (e) {}
 
-const readJson = (filePath) => {
+/* ---------- ملفات JSON (كتابة متزامنة عشان ما يحصلش تضارب) ---------- */
+function readJson(filePath) {
     try {
         if (!fs.existsSync(filePath)) return {};
-        const content = fs.readFileSync(filePath, 'utf8');
-        const parsed = JSON.parse(content);
+        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
         return (typeof parsed === 'object' && parsed !== null) ? parsed : {};
-    } catch (err) {
-        try { fs.writeFileSync(filePath, JSON.stringify({}, null, 2), 'utf8'); } catch (e) {}
+    } catch (e) {
         return {};
     }
-};
+}
 
-const writeJson = (filePath, data) => {
-    return dbQueue.enqueue(() => {
-        try {
-            const tempPath = `${filePath}.${Date.now()}.tmp`;
-            fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf8');
-            fs.renameSync(tempPath, filePath);
-        } catch (err) {}
-    });
-};
-
-const decode = jid => {
-    if (!jid) return '';
+function writeJson(filePath, data) {
     try {
-        if (jid.includes(':')) jid = jid.split(':')[0] + '@s.whatsapp.net';
-        return (jidDecode(jid)?.user || jid.split('@')[0]) + '@s.whatsapp.net';
+        const tempPath = `${filePath}.${Date.now()}.tmp`;
+        fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf8');
+        fs.renameSync(tempPath, filePath);
     } catch (e) {
-        return jid;
+        console.error('[رادار] فشل الحفظ:', e.message);
     }
-};
+}
 
-const purgeOldMedia = () => {
+// الكاش الحي في الذاكرة، ويتحفظ على الديسك كل 3 ثواني بالكتير
+let liveCache = readJson(liveCacheFile);
+let saveTimer = null;
+function scheduleLiveSave() {
+    if (saveTimer) return;
+    saveTimer = setTimeout(() => {
+        saveTimer = null;
+        writeJson(liveCacheFile, liveCache);
+    }, 3000);
+}
+
+/* ---------- تنظيف الميديا القديمة (كل ساعة، أكتر من 72 ساعة) ---------- */
+function purgeOldMedia() {
     try {
-        if (!fs.existsSync(mediaCacheDir)) return;
-        const files = fs.readdirSync(mediaCacheDir);
         const now = Date.now();
         const maxAge = 72 * 60 * 60 * 1000;
-        files.forEach(file => {
+        for (const file of fs.readdirSync(mediaCacheDir)) {
             const filePath = path.join(mediaCacheDir, file);
-            const stats = fs.statSync(filePath);
-            if (now - stats.mtimeMs > maxAge) fs.unlinkSync(filePath);
-        });
+            if (now - fs.statSync(filePath).mtimeMs > maxAge) fs.unlinkSync(filePath);
+        }
     } catch (e) {}
-};
+}
 setTimeout(purgeOldMedia, 4000);
+setInterval(purgeOldMedia, 60 * 60 * 1000).unref();
 
-async function downloadMediaBuffer(messageObj) {
-    try {
-        let inner = messageObj;
-        ['ephemeralMessage', 'viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension', 'documentWithCaptionMessage'].forEach(wrapper => {
-            if (inner?.[wrapper]?.message) inner = inner[wrapper].message;
-        });
-
-        let mediaType = null;
-        let mediaObj = null;
-
-        if (inner.imageMessage) {
-            mediaType = 'image';
-            mediaObj = inner.imageMessage;
-        } else if (inner.stickerMessage) {
-            mediaType = 'sticker';
-            mediaObj = inner.stickerMessage;
-        } else if (inner.videoMessage) {
-            mediaType = 'video';
-            mediaObj = inner.videoMessage;
-        } else if (inner.audioMessage) {
-            mediaType = 'audio';
-            mediaObj = inner.audioMessage;
-        } else if (inner.documentMessage) {
-            mediaType = 'document';
-            mediaObj = inner.documentMessage;
+/* ---------- أدوات الرسائل ---------- */
+function unwrap(message) {
+    let inner = message;
+    let changed = true;
+    while (changed) {
+        changed = false;
+        for (const w of WRAPPERS) {
+            if (inner?.[w]?.message) {
+                inner = inner[w].message;
+                changed = true;
+            }
         }
+    }
+    return inner || {};
+}
 
-        if (!mediaType || !mediaObj) return null;
+function getMedia(c) {
+    if (c.imageMessage)    return { type: 'imageMessage',    kind: 'image',    obj: c.imageMessage };
+    if (c.stickerMessage)  return { type: 'stickerMessage',  kind: 'sticker',  obj: c.stickerMessage };
+    if (c.videoMessage)    return { type: 'videoMessage',    kind: 'video',    obj: c.videoMessage };
+    if (c.audioMessage)    return { type: 'audioMessage',    kind: 'audio',    obj: c.audioMessage };
+    if (c.documentMessage) return { type: 'documentMessage', kind: 'document', obj: c.documentMessage };
+    return null;
+}
 
-        const stream = await downloadContentFromMessage(mediaObj, mediaType);
-        let buffer = Buffer.from([]);
-        for await (const chunk of stream) {
-            buffer = Buffer.concat([buffer, chunk]);
-        }
-        return buffer.length > 0 ? buffer : null;
-    } catch (err) {
-        return null;
+async function downloadBuffer(media) {
+    const stream = await downloadContentFromMessage(media.obj, media.kind);
+    const chunks = [];
+    for await (const chunk of stream) chunks.push(chunk);
+    const buffer = Buffer.concat(chunks);
+    return buffer.length > 0 ? buffer : null;
+}
+
+/* ---------- تسجيل الرسالة المحذوفة ---------- */
+function saveDeleted(msgId) {
+    const cached = liveCache[msgId];
+    if (!cached) return;
+
+    delete liveCache[msgId];
+    scheduleLiveSave();
+
+    const deletedData = readJson(deletedFile);
+    if (!deletedData[cached.chatId]) deletedData[cached.chatId] = {};
+    if (!deletedData[cached.chatId][cached.storageKey]) deletedData[cached.chatId][cached.storageKey] = [];
+
+    let list = deletedData[cached.chatId][cached.storageKey];
+    list.push({
+        type: cached.type,
+        content: cached.content,
+        mediaFileName: cached.mediaFileName,
+        mimetype: cached.mimetype,
+        ptt: cached.ptt,
+        fileName: cached.fileName,
+        jid: cached.jid,
+        time: cached.time
+    });
+    if (list.length > 150) list = list.slice(-150);
+    deletedData[cached.chatId][cached.storageKey] = list;
+
+    writeJson(deletedFile, deletedData);
+    console.log(`[رادار] تم تسجيل رسالة محذوفة من ${cached.storageKey}`);
+}
+
+async function handleIncoming(m) {
+    // رسالة حذف (REVOKE)
+    const revoke = m?.message?.protocolMessage;
+    if (revoke && (revoke.type === 0 || revoke.type === 'REVOKE') && revoke.key?.id) {
+        saveDeleted(revoke.key.id);
+        return;
+    }
+
+    if (!m?.message || m.key?.fromMe) return;
+    const chatId = m.key.remoteJid;
+    if (!chatId || !chatId.endsWith('@g.us')) return;
+
+    const rawSender = m.key.participant || m.participant || chatId;
+    const senderClean = rawSender.split('@')[0].split(':')[0];
+    const storageKey = senderClean + '@s.whatsapp.net';
+    const mentionJid = senderClean + (rawSender.includes('@lid') ? '@lid' : '@s.whatsapp.net');
+
+    const c = unwrap(m.message);
+    const media = getMedia(c);
+    const content = c.conversation ||
+                    c.extendedTextMessage?.text ||
+                    c.imageMessage?.caption ||
+                    c.videoMessage?.caption ||
+                    c.documentMessage?.caption || '';
+
+    if (!media && !content) return;
+
+    const entry = {
+        chatId,
+        storageKey,
+        jid: mentionJid,
+        type: media ? media.type : 'text',
+        content,
+        mediaFileName: null,
+        mimetype: media?.obj?.mimetype || null,
+        ptt: media?.obj?.ptt ?? null,
+        fileName: media?.obj?.fileName || null,
+        time: new Date().toLocaleString('ar-EG', { timeZone: 'Africa/Cairo' })
+    };
+
+    liveCache[m.key.id] = entry;
+    const keys = Object.keys(liveCache);
+    if (keys.length > MAX_LIVE) delete liveCache[keys[0]];
+    scheduleLiveSave();
+
+    if (media && Number(media.obj.fileLength || 0) <= MAX_MEDIA_BYTES) {
+        try {
+            const buffer = await downloadBuffer(media);
+            if (buffer) {
+                const fileName = `elite_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.bin`;
+                fs.writeFileSync(path.join(mediaCacheDir, fileName), buffer);
+                entry.mediaFileName = fileName;
+                scheduleLiveSave();
+            }
+        } catch (e) {}
     }
 }
 
-let isListenerActive = false;
-function setupBackgroundListener(sock) {
-    if (isListenerActive || !sock || !sock.ev) return;
-    isListenerActive = true;
+/* ---------- تشغيل المراقبة (مرة واحدة لكل اتصال) ---------- */
+function startListener(sock) {
+    if (!sock?.ev) return;
+    globalThis.__radarSocks = globalThis.__radarSocks || new WeakSet();
+    if (globalThis.__radarSocks.has(sock)) return;
+    globalThis.__radarSocks.add(sock);
 
-    sock.ev.on('messages.upsert', async (chatUpdate) => {
-        try {
-            const m = chatUpdate?.messages?.[0];
-            if (!m || !m.message || m.key.fromMe) return;
-            const chatId = m.key?.remoteJid;
-            if (!chatId || !chatId.endsWith('@g.us')) return;
-
-            const rawSender = m.key.participant || m.participant || chatId;
-            const senderClean = rawSender.split('@')[0].split(':')[0];
-            const storageKey = senderClean + '@s.whatsapp.net';
-
-            let c = m.message;
-            ['ephemeralMessage', 'viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension', 'documentWithCaptionMessage'].forEach(wrapper => {
-                if (c?.[wrapper]?.message) c = c[wrapper].message;
-            });
-
-            let realType = 'text';
-            if (c.imageMessage) realType = 'imageMessage';
-            else if (c.videoMessage) realType = 'videoMessage';
-            else if (c.audioMessage) realType = 'audioMessage';
-            else if (c.stickerMessage) realType = 'stickerMessage';
-            else if (c.documentMessage) realType = 'documentMessage';
-
-            let messageContent = c.conversation || 
-                                 c.extendedTextMessage?.text || 
-                                 c.imageMessage?.caption || 
-                                 c.videoMessage?.caption || 
-                                 c.documentMessage?.caption || '';
-
-            let mediaFileName = null;
-            if (realType !== 'text') {
-                try {
-                    const buffer = await downloadMediaBuffer(m.message);
-                    if (buffer && buffer.length > 0) {
-                        mediaFileName = `elite_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.bin`;
-                        fs.writeFileSync(path.join(mediaCacheDir, mediaFileName), buffer);
-                    }
-                } catch (e) {}
-            }
-
-            const liveCache = readJson(liveCacheFile);
-            liveCache[m.key.id] = {
-                chatId,
-                storageKey,
-                type: realType,
-                content: messageContent,
-                mediaFileName,
-                time: new Date().toLocaleString('ar-EG', { timeZone: 'Africa/Cairo' })
-            };
-
-            const keys = Object.keys(liveCache);
-            if (keys.length > 1500) delete liveCache[keys[0]];
-            await writeJson(liveCacheFile, liveCache);
-        } catch (err) {}
+    sock.ev.on('messages.upsert', async ({ messages }) => {
+        for (const m of messages || []) {
+            try { await handleIncoming(m); } catch (e) { console.error('[رادار]', e.message); }
+        }
     });
 
-    sock.ev.on('messages.update', async (updates) => {
-        try {
-            for (const update of updates) {
-                const isRevoked = update.update?.messageStubType === 68 || 
-                                  update.message?.protocolMessage?.type === 0 ||
-                                  update.update?.message?.protocolMessage?.type === 0;
-
-                if (isRevoked) {
-                    const msgId = update.key?.id || update.update?.key?.id;
-                    if (!msgId) continue;
-
-                    const liveCache = readJson(liveCacheFile);
-                    const cachedMsg = liveCache[msgId];
-                    if (!cachedMsg) continue;
-
-                    const deletedData = readJson(deletedFile);
-                    if (!deletedData[cachedMsg.chatId]) deletedData[cachedMsg.chatId] = {};
-                    if (!deletedData[cachedMsg.chatId][cachedMsg.storageKey]) deletedData[cachedMsg.chatId][cachedMsg.storageKey] = [];
-
-                    let userList = deletedData[cachedMsg.chatId][cachedMsg.storageKey];
-                    
-                    const isAlreadySaved = userList.some(item => item.content === cachedMsg.content && item.mediaFileName === cachedMsg.mediaFileName && item.time === cachedMsg.time);
-                    if (!isAlreadySaved) {
-                        userList.push({
-                            type: cachedMsg.type,
-                            content: cachedMsg.content,
-                            mediaFileName: cachedMsg.mediaFileName,
-                            time: cachedMsg.time
-                        });
-                        if (userList.length > 150) userList = userList.slice(-150);
-                        deletedData[cachedMsg.chatId][cachedMsg.storageKey] = userList;
-                        await writeJson(deletedFile, deletedData);
-                    }
-                }
-            }
-        } catch (e) {}
+    sock.ev.on('messages.update', (updates) => {
+        for (const u of updates || []) {
+            try {
+                const stub = u.update?.messageStubType;
+                const revoked = stub === 1 || stub === 'REVOKE' || u.update?.message === null;
+                if (revoked && u.key?.id) saveDeleted(u.key.id);
+            } catch (e) {}
+        }
     });
+
+    console.log('[رادار] تم تشغيل مراقبة المحذوفات');
 }
 
+/* ---------- الأمر ---------- */
 module.exports = {
     command: 'المحذوف',
     description: 'استرجاع المحذوفات والميديا بواجهة احترافية',
     category: 'tools',
+    startListener,
     async execute(sock, msg, args) {
         try {
-            setupBackgroundListener(sock);
+            startListener(sock);
 
             const groupJid = msg.key.remoteJid;
             if (!groupJid.endsWith('@g.us')) {
                 return await sock.sendMessage(groupJid, { text: '🚨 *عذراً، هذا الأمر مخصص للمجموعات فقط!*' }, { quoted: msg });
             }
 
-            const sender = decode(msg.key.participant || groupJid);
-            const senderLid = sender.split('@')[0];
-
-            if (!eliteNumbers.includes(senderLid) && !msg.key.fromMe) {
+            const senderNum = (msg.key.participant || '').split('@')[0].split(':')[0];
+            if (!msg.key.fromMe && !isElite(senderNum)) {
                 return await sock.sendMessage(groupJid, { text: '⛔ *عذراً، هذا الأمر مخصص لطاقم المشرفين والنخبة فقط!*' }, { quoted: msg });
             }
 
             const fullText = msg.message?.conversation || msg.message?.extendedTextMessage?.text || '';
             const cleanText = fullText.trim();
-            const isMediaRequest = cleanText.includes('ميديا') || args?.some(arg => arg.toLowerCase().includes('ميديا'));
-            const isDeleteAction = cleanText.includes('حذف') || args?.some(arg => arg.toLowerCase().includes('حذف'));
+            const isMediaRequest = cleanText.includes('ميديا') || args?.some(a => a.toLowerCase().includes('ميديا'));
+            const isDeleteAction = cleanText.includes('حذف') || args?.some(a => a.toLowerCase().includes('حذف'));
 
             let targetRaw = '';
             const context = msg.message?.extendedTextMessage?.contextInfo;
@@ -245,15 +240,14 @@ module.exports = {
                 if (context.participant) targetRaw = context.participant;
                 else if (context.mentionedJid?.length > 0) targetRaw = context.mentionedJid[0];
             }
-
             if (!targetRaw && args && args.length > 0) {
-                const possibleNum = args.find(arg => arg.match(/^\d+$/));
+                const possibleNum = args.find(a => a.match(/^\d+$/));
                 if (possibleNum) targetRaw = possibleNum;
             }
 
             if (!targetRaw) {
                 let helpText = `╔══════════════════════╗\n`;
-                helpText += `   🛡️ **نظام رادار المحذوفات** 🛡️\n`;
+                helpText += `   🛡️ *نظام رادار المحذوفات* 🛡️\n`;
                 helpText += `╚══════════════════════╝\n\n`;
                 helpText += `🔹 \`.المحذوف\` ➔ كشف النصوص المحذوفة.\n`;
                 helpText += `🔹 \`.المحذوف ميديا\` ➔ استرجاع الصور والملفات.\n`;
@@ -266,111 +260,128 @@ module.exports = {
 
             const deletedData = readJson(deletedFile);
             let exactMatchKey = null;
-
             if (deletedData[groupJid]) {
                 for (const key of Object.keys(deletedData[groupJid])) {
                     const keyDigits = key.replace(/[^0-9]/g, '').slice(-9);
-                    if (keyDigits === targetDigits || key.includes(targetRaw)) {
+                    if (keyDigits === targetDigits) {
                         exactMatchKey = key;
                         break;
                     }
                 }
             }
 
-            const targetJidForMention = exactMatchKey || (targetDigits + '@s.whatsapp.net');
+            const userMessages = exactMatchKey ? (deletedData[groupJid][exactMatchKey] || []) : [];
+            const mentionJid = userMessages.find(i => i.jid)?.jid || (targetDigits + '@s.whatsapp.net');
 
+            // تفريغ السجل
             if (isDeleteAction) {
-                if (exactMatchKey && deletedData[groupJid][exactMatchKey]) {
+                if (exactMatchKey) {
                     deletedData[groupJid][exactMatchKey] = [];
-                    await writeJson(deletedFile, deletedData);
+                    writeJson(deletedFile, deletedData);
                 }
-                let clearText = `🗑️ *تم تفريغ سجل المحذوفات بنجاح للعضو:* @${targetDigits}`;
-                return await sock.sendMessage(groupJid, { text: clearText, mentions: [targetJidForMention] }, { quoted: msg });
+                return await sock.sendMessage(groupJid, {
+                    text: `🗑️ *تم تفريغ سجل المحذوفات بنجاح للعضو:* @${targetDigits}`,
+                    mentions: [mentionJid]
+                }, { quoted: msg });
             }
 
-            if (!exactMatchKey || !deletedData[groupJid][exactMatchKey] || deletedData[groupJid][exactMatchKey].length === 0) {
-                let notFoundText = `⚠️ *لا توجد رسائل أو ميديا محذوفة مسجلة لهذا العضو حتى الآن!*`;
-                return await sock.sendMessage(groupJid, { text: notFoundText, mentions: [targetJidForMention] }, { quoted: msg });
+            if (userMessages.length === 0) {
+                return await sock.sendMessage(groupJid, {
+                    text: `⚠️ *لا توجد رسائل أو ميديا محذوفة مسجلة لهذا العضو حتى الآن!*`,
+                    mentions: [mentionJid]
+                }, { quoted: msg });
             }
 
-            let userMessages = deletedData[groupJid][exactMatchKey];
-
+            // استرجاع الميديا
             if (isMediaRequest) {
-                let mediaItemsToSent = [];
-                let seenHashes = new Set();
+                const items = [];
+                const seen = new Set();
 
-                userMessages.forEach((item) => {
-                    if (item.mediaFileName) {
-                        try {
-                            const filePath = path.join(mediaCacheDir, item.mediaFileName);
-                            if (fs.existsSync(filePath)) {
-                                const fileBuffer = fs.readFileSync(filePath);
-                                const fileHash = crypto.createHash('md5').update(fileBuffer).digest('hex');
-                                const fileKey = `${fileHash}_${item.type}`;
-
-                                if (!seenHashes.has(fileKey)) {
-                                    seenHashes.add(fileKey);
-                                    mediaItemsToSent.push({ type: item.type, fileName: item.mediaFileName, caption: item.content });
-                                }
-                            }
-                        } catch (e) {}
-                    }
-                });
-
-                if (mediaItemsToSent.length === 0) {
-                    let noMediaText = `📁 *عذراً، لا توجد أي ملفات ميديا محذوفة مسجلة لهذا العضو في الذاكرة!*`;
-                    return await sock.sendMessage(groupJid, { text: noMediaText, mentions: [targetJidForMention] }, { quoted: msg });
+                for (const item of userMessages) {
+                    if (!item.mediaFileName) continue;
+                    try {
+                        const filePath = path.join(mediaCacheDir, item.mediaFileName);
+                        if (!fs.existsSync(filePath)) continue;
+                        const hash = crypto.createHash('md5').update(fs.readFileSync(filePath)).digest('hex');
+                        const key = `${hash}_${item.type}`;
+                        if (seen.has(key)) continue;
+                        seen.add(key);
+                        items.push(item);
+                    } catch (e) {}
                 }
 
-                await sock.sendMessage(groupJid, { text: `🚀 *جاري سحب واسترجاع الميديا المحذوفة بسرعة... يرجى الانتظار!*`, mentions: [targetJidForMention] }, { quoted: msg });
+                if (items.length === 0) {
+                    return await sock.sendMessage(groupJid, {
+                        text: `📁 *عذراً، لا توجد أي ملفات ميديا محذوفة مسجلة لهذا العضو في الذاكرة!*`,
+                        mentions: [mentionJid]
+                    }, { quoted: msg });
+                }
 
-                for (const media of mediaItemsToSent) {
+                await sock.sendMessage(groupJid, {
+                    text: `🚀 *جاري سحب واسترجاع الميديا المحذوفة... يرجى الانتظار!*`,
+                    mentions: [mentionJid]
+                }, { quoted: msg });
+
+                for (const media of items) {
                     try {
-                        const filePath = path.join(mediaCacheDir, media.fileName);
-                        if (!fs.existsSync(filePath)) continue;
-
-                        const buffer = fs.readFileSync(filePath);
+                        const buffer = fs.readFileSync(path.join(mediaCacheDir, media.mediaFileName));
                         if (!buffer || buffer.length === 0) continue;
 
                         if (media.type === 'imageMessage') {
-                            await sock.sendMessage(groupJid, { image: buffer, caption: media.caption || '' });
+                            await sock.sendMessage(groupJid, { image: buffer, caption: media.content || '' });
                         } else if (media.type === 'stickerMessage') {
                             await sock.sendMessage(groupJid, { sticker: buffer });
                         } else if (media.type === 'videoMessage') {
-                            await sock.sendMessage(groupJid, { video: buffer, caption: media.caption || '' });
+                            await sock.sendMessage(groupJid, { video: buffer, caption: media.content || '' });
                         } else if (media.type === 'audioMessage') {
-                            await sock.sendMessage(groupJid, { audio: buffer, mimetype: 'audio/mp4', ptt: true });
+                            await sock.sendMessage(groupJid, {
+                                audio: buffer,
+                                mimetype: media.mimetype || 'audio/ogg; codecs=opus',
+                                ptt: media.ptt ?? true
+                            });
+                        } else if (media.type === 'documentMessage') {
+                            await sock.sendMessage(groupJid, {
+                                document: buffer,
+                                mimetype: media.mimetype || 'application/octet-stream',
+                                fileName: media.fileName || 'file',
+                                caption: media.content || ''
+                            });
                         }
-                        await new Promise(resolve => setTimeout(resolve, 700));
-                    } catch (err) {}
+                        await new Promise(r => setTimeout(r, 700));
+                    } catch (e) {
+                        console.error('[رادار] فشل إرسال ميديا:', e.message);
+                    }
                 }
                 return;
             }
 
-            let textMessages = userMessages.filter(item => item.content && !item.mediaFileName);
+            // استرجاع النصوص
+            const textMessages = userMessages.filter(i => i.content && !i.mediaFileName).slice(-30);
 
-            let summaryText = `╔══════════════════════╗\n`;
-            summaryText += `   🎯 **سجل الرسائل المحذوفة** 🎯\n`;
-            summaryText += `╚══════════════════════╝\n`;
-            summaryText += `👤 **العضو المستهدف:** @${targetDigits}\n`;
-            summaryText += `📊 **الرسائل المحفوظة:** ${textMessages.length}\n`;
-            summaryText += `──────────────────────\n\n`;
+            let summary = `╔══════════════════════╗\n`;
+            summary += `   🎯 *سجل الرسائل المحذوفة* 🎯\n`;
+            summary += `╚══════════════════════╝\n`;
+            summary += `👤 *العضو المستهدف:* @${targetDigits}\n`;
+            summary += `📊 *الرسائل النصية:* ${textMessages.length}\n`;
+            summary += `──────────────────────\n\n`;
 
             if (textMessages.length === 0) {
-                summaryText += `⚠️ *لا توجد رسائل نصية محذوفة مسجلة لهذا العضو.*\n`;
+                summary += `⚠️ *لا توجد رسائل نصية محذوفة مسجلة لهذا العضو.*\n\n`;
+                summary += `💡 *لاسترجاع الصور والملفات، أرسل:* \`.المحذوف ميديا\``;
             } else {
                 textMessages.forEach((item) => {
-                    summaryText += `⏱️ [${item.time}]\n`;
-                    summaryText += `💬 ${item.content}\n`;
-                    summaryText += `──────────────────────\n`;
+                    summary += `⏱️ [${item.time}]\n`;
+                    summary += `💬 ${item.content}\n`;
+                    summary += `──────────────────────\n`;
                 });
-                summaryText += `\n💡 *لاسترجاع الصور والملفات، أرسل:* \`.المحذوف ميديا\``;
+                summary += `\n💡 *لاسترجاع الصور والملفات، أرسل:* \`.المحذوف ميديا\``;
             }
 
-            await sock.sendMessage(groupJid, { text: summaryText, mentions: [targetJidForMention] }).catch(() => {});
+            await sock.sendMessage(groupJid, { text: summary, mentions: [mentionJid] }).catch(() => {});
 
         } catch (err) {
-            console.error(err);
+            console.error('[رادار] خطأ:', err);
+            await sock.sendMessage(msg.key.remoteJid, { text: '❌ حصل خطأ في أمر المحذوف.' }, { quoted: msg }).catch(() => {});
         }
     }
 };

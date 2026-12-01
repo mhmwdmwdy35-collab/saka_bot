@@ -33,7 +33,19 @@ async function handleMessages(sock, { messages }) {
         message = messages[0];
         if (!message) return;
 
-        const body = message.message?.conversation ||
+        // ✅ قراءة ضغطات الأزرار (Native Flow / Buttons / List)
+        let buttonId = '';
+        try {
+            const ir = message.message?.interactiveResponseMessage;
+            if (ir?.nativeFlowResponseMessage?.paramsJson) {
+                buttonId = JSON.parse(ir.nativeFlowResponseMessage.paramsJson).id || '';
+            }
+        } catch (e) {}
+
+        const body = buttonId ||
+                     message.message?.buttonsResponseMessage?.selectedButtonId ||
+                     message.message?.listResponseMessage?.singleSelectReply?.selectedRowId ||
+                     message.message?.conversation ||
                      message.message?.extendedTextMessage?.text ||
                      message.message?.imageMessage?.caption ||
                      message.message?.videoMessage?.caption || '';
