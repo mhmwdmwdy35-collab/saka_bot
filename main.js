@@ -181,7 +181,9 @@ async function startBot() {
                 }
 
                 const isLoggedOut = statusCode === DisconnectReason.loggedOut;
-                logger.warn(`Disconnected: ${errorMessage || 'Unknown reason'}`);
+
+                // ✅ طباعة رقم الخطأ عشان نعرف سبب الرفض بالظبط
+                logger.warn(`Disconnected: ${errorMessage || 'Unknown reason'} | CODE: ${statusCode}`);
 
                 if (isLoggedOut) {
                     playSound('LOGGOUT.mp3');
