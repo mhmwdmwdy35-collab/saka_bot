@@ -1,20 +1,51 @@
-const { generateWAMessageFromContent, proto } = require('@whiskeysockets/baileys');
+const fs = require('fs');
+const { generateWAMessageFromContent, prepareWAMessageMedia, proto } = require('@whiskeysockets/baileys');
 
-async function sendButtons(sock, jid, { body, footer, buttons }, quoted) {
+async function sendButtons(sock, jid, { body, footer, buttons, image, video }, quoted) {
+    // رأس الرسالة: فيديو متحرك أو صورة (اختياري). Buffer أو مسار ملف
+    let header = null;
+    try {
+        if (video && (Buffer.isBuffer(video) || fs.existsSync(video))) {
+            const buffer = Buffer.isBuffer(video) ? video : fs.readFileSync(video);
+            const media = await prepareWAMessageMedia(
+                { video: buffer, gifPlayback: true },
+                { upload: sock.waUploadToServer }
+            );
+            header = proto.Message.InteractiveMessage.Header.create({
+                title: '',
+                hasMediaAttachment: true,
+                videoMessage: media.videoMessage
+            });
+        } else if (image && (Buffer.isBuffer(image) || fs.existsSync(image))) {
+            const buffer = Buffer.isBuffer(image) ? image : fs.readFileSync(image);
+            const media = await prepareWAMessageMedia({ image: buffer }, { upload: sock.waUploadToServer });
+            header = proto.Message.InteractiveMessage.Header.create({
+                title: '',
+                hasMediaAttachment: true,
+                imageMessage: media.imageMessage
+            });
+        }
+    } catch (e) {
+        console.error('[buttons] فشل تجهيز الميديا:', e.message);
+    }
+
+    const interactive = {
+        body: proto.Message.InteractiveMessage.Body.create({ text: body }),
+        footer: proto.Message.InteractiveMessage.Footer.create({ text: footer || '' }),
+        nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
+            buttons: buttons.map(b => ({
+                name: b.name,
+                buttonParamsJson: JSON.stringify(b.params)
+            }))
+        })
+    };
+    if (header) interactive.header = header;
+
     const msg = generateWAMessageFromContent(jid, {
         viewOnceMessage: {
             message: {
                 messageContextInfo: { deviceListMetadata: {}, deviceListMetadataVersion: 2 },
-                interactiveMessage: proto.Message.InteractiveMessage.create({
-                    body: proto.Message.InteractiveMessage.Body.create({ text: body }),
-                    footer: proto.Message.InteractiveMessage.Footer.create({ text: footer || '' }),
-                    nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
-                        buttons: buttons.map(b => ({
-                            name: b.name,
-                            buttonParamsJson: JSON.stringify(b.params)
-                        }))
-                    })
-                })
+                interactiveMessage: proto.Message.InteractiveMessage.create(interactive)
             }
         }
     }, { quoted, userJid: sock.user.id });

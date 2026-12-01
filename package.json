@@ -4,7 +4,8 @@
   "description": "WhatsApp Bot",
   "main": "main.js",
   "scripts": {
-    "start": "node main.js"
+    "start": "node main.js",
+    "postinstall": "sed -i 's/Platform[.]WEB/Platform.MACOS/g' node_modules/@whiskeysockets/baileys/lib/Utils/validate-connection.js || true"
   },
   "dependencies": {
     "@whiskeysockets/baileys": "^6.4.0",

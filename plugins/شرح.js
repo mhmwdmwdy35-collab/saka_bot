@@ -5,6 +5,9 @@ const { sendButtons } = require('../utils/buttons');
 
 const P = config.prefix || '.';
 
+// فيديو ساكاموتو (حطه في فولدر البوت باسم sakamoto.mp4)
+const VIDEO_PATH = path.join(__dirname, '..', 'sakamoto.mp4');
+
 // الأقسام: المفتاح هو اللي بيتكتب بعد الأمر (.شرح عامة)
 const CATEGORIES = {
   'عامة':   '⚡ الأوامر العامة',
@@ -49,7 +52,8 @@ module.exports = {
     const jid = msg.key.remoteJid;
     try {
       const all = loadAllCommands();
-      const choice = (args[0] || '').trim();
+      const argList = msg.args || args || [];
+      const choice = (argList[0] || '').trim();
 
       // ===== عرض قسم معيّن =====
       if (choice && CATEGORIES[choice]) {
@@ -71,6 +75,7 @@ module.exports = {
       const total = Object.values(all).reduce((n, l) => n + l.length, 0);
       const body =
         `🌟 *SAKAbot MENU* 🌟\n\n` +
+        `❝ من الذي أزعجني من ثباتي ❞\n\n` +
         `✨ أهلاً بك يا قائد\n` +
         `📊 عدد الأوامر: ${total}\n\n` +
         `اضغط على الزرار تحت واختار القسم 👇`;
@@ -83,13 +88,14 @@ module.exports = {
 
       try {
         await sendButtons(sock, jid, {
+          video: VIDEO_PATH,
           body,
           footer: 'SAKAbot - الأقوى والأفضل دائماً',
           buttons: [
             {
               name: 'single_select',
               params: {
-                title: 'اختر قسمك',
+                title: 'اختر قسمك أيها الضعيف',
                 sections: [{ title: 'الأقسام', rows }]
               }
             },

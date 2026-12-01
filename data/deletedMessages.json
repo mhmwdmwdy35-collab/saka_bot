@@ -231,6 +231,18 @@
         "messagePayload": null,
         "time": "٢٣‏/٩‏/٢٠٢٦، ٧:١٦:٣٠ م"
       }
+    ],
+    "19383673991221@s.whatsapp.net": [
+      {
+        "type": "audioMessage",
+        "content": "",
+        "mediaFileName": "elite_1796126089071_30776a81.bin",
+        "mimetype": "audio/ogg; codecs=opus",
+        "ptt": true,
+        "fileName": null,
+        "jid": "19383673991221@lid",
+        "time": "١‏/١٢‏/٢٠٢٦، ١:٥٤:٤٨ م"
+      }
     ]
   },
   "120363411026204900@g.us": {
