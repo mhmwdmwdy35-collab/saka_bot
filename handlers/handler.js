@@ -12,23 +12,42 @@ const commands = new Map();
 const AUTO_FOOTER = 'SAKAbot - الأقوى والأفضل دائماً';
 const MAX_AUTO_LEN = 1000;
 
-// أوامر مستثناة من الأزرار (بتفضل ترد زي ما هي)
-const NO_BUTTONS = ['b', 'z', 'f'];
+// ✅ خيارات كل أمر (هتظهر كأزرار تحت رده)
+// text: اللي مكتوب على الزرار | cmd: الأمر اللي بيتنفذ (بدون النقطة)
+// target: true لو الأمر محتاج عضو (reply أو mention)
+const COMMAND_OPTIONS = {
+    'المحذوف': [
+        { text: 'المحذوف',       cmd: 'المحذوف',       target: true },
+        { text: 'المحذوف ميديا', cmd: 'المحذوف ميديا', target: true }
+    ]
+    // مثال لأمر تاني:
+    // 'اسم_الأمر': [
+    //     { text: 'الخيار الأول', cmd: 'اسم_الأمر خيار1' },
+    //     { text: 'الخيار التاني', cmd: 'اسم_الأمر خيار2' }
+    // ]
+};
 
-function autoButtonsSock(sock) {
+function autoButtonsSock(sock, commandName, targetDigits) {
     // تشغيل/إيقاف من Railway: AUTO_BUTTONS=1 للتشغيل، ومسحه للإيقاف
     if (process.env.AUTO_BUTTONS !== '1') return sock;
+
+    const options = COMMAND_OPTIONS[commandName];
+    if (!options || options.length === 0) return sock;                 // أمر من غير خيارات: رد عادي
+    if (options.some(o => o.target) && !targetDigits) return sock;     // محتاج عضو ومفيش: رد عادي
+
     const P = config.prefix || '.';
-    const buttons = [
-        { name: 'quick_reply', params: { display_text: '📋 القائمة', id: `${P}شرح` } },
-        { name: 'cta_url', params: { display_text: 'مملكة المطور', url: 'https://whatsapp.com/channel/0029VbEA0Mw72WTvrllrOv1R' } },
-        { name: 'quick_reply', params: { display_text: 'تحدث إلى الصانع', id: `${P}المطور` } }
-    ];
+    const buttons = options.map(o => ({
+        name: 'quick_reply',
+        params: {
+            display_text: o.text,
+            id: `${P}${o.cmd}${o.target && targetDigits ? ' ' + targetDigits : ''}`
+        }
+    }));
 
     return new Proxy(sock, {
         get(target, prop) {
             if (prop === 'sendMessage') {
-                return async (jid, content, options) => {
+                return async (jid, content, opts) => {
                     const keys = content ? Object.keys(content) : [];
                     const isPlainText = typeof content?.text === 'string'
                         && content.text.length > 0
@@ -41,12 +60,12 @@ function autoButtonsSock(sock) {
                                 footer: AUTO_FOOTER,
                                 buttons,
                                 mentions: content.mentions
-                            }, options?.quoted);
+                            }, opts?.quoted);
                         } catch (e) {
                             console.error('[auto-buttons] فشل، بيتبعت نص عادي:', e.message);
                         }
                     }
-                    return target.sendMessage(jid, content, options);
+                    return target.sendMessage(jid, content, opts);
                 };
             }
             const v = target[prop];
@@ -177,13 +196,17 @@ async function handleMessages(sock, { messages }) {
             return;
         }
 
-        // ✅ الأزرار التلقائية (ما عدا الأوامر المستثناة)
-        const cmdSock = NO_BUTTONS.includes(commandWithoutPrefix) ? sock : autoButtonsSock(sock);
+        // ✅ العضو المستهدف (reply / mention / رقم في الأمر) عشان يتحط جوه الأزرار
+        const ctx = message.message?.extendedTextMessage?.contextInfo;
+        const targetRaw = ctx?.participant || ctx?.mentionedJid?.[0] || args.find(a => /^\d+$/.test(a)) || '';
+        const targetDigits = String(targetRaw).replace(/[^0-9]/g, '');
+
+        const cmdSock = autoButtonsSock(sock, commandWithoutPrefix, targetDigits);
 
         if (typeof handler === 'function') {
-            await handler(cmdSock, message);
+            await handler(cmdSock, message, args);
         } else if (typeof handler.execute === 'function') {
-            await handler.execute(cmdSock, message);
+            await handler.execute(cmdSock, message, args);
         } else {
             throw new Error('المعالج غير صالح: لا توجد دالة execute');
         }
