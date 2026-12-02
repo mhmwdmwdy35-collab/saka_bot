@@ -1,8 +1,7 @@
 const fs = require('fs');
 const { generateWAMessageFromContent, prepareWAMessageMedia, proto } = require('@whiskeysockets/baileys');
 
-async function sendButtons(sock, jid, { body, footer, buttons, image, video }, quoted) {
-    // رأس الرسالة: فيديو متحرك أو صورة (اختياري). Buffer أو مسار ملف
+async function sendButtons(sock, jid, { body, footer, buttons, image, video, mentions }, quoted) {
     let header = null;
     try {
         if (video && (Buffer.isBuffer(video) || fs.existsSync(video))) {
@@ -40,6 +39,7 @@ async function sendButtons(sock, jid, { body, footer, buttons, image, video }, q
         })
     };
     if (header) interactive.header = header;
+    if (mentions && mentions.length) interactive.contextInfo = { mentionedJid: mentions };
 
     const msg = generateWAMessageFromContent(jid, {
         viewOnceMessage: {
@@ -61,6 +61,8 @@ async function sendButtons(sock, jid, { body, footer, buttons, image, video }, q
             }]
         }]
     });
+
+    return msg;
 }
 
 module.exports = { sendButtons };

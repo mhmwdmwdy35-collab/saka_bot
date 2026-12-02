@@ -5,8 +5,55 @@ const fs = require('fs-extra');
 const path = require('path');
 const { isElite } = require('../haykala/elite');
 const { playSound } = require('../main');
+const { sendButtons } = require('../utils/buttons');
 
 const commands = new Map();
+
+const AUTO_FOOTER = 'SAKAbot - الأقوى والأفضل دائماً';
+const MAX_AUTO_LEN = 1000;
+
+// أوامر مستثناة من الأزرار (بتفضل ترد زي ما هي)
+const NO_BUTTONS = ['b', 'z', 'f'];
+
+function autoButtonsSock(sock) {
+    // تشغيل/إيقاف من Railway: AUTO_BUTTONS=1 للتشغيل، ومسحه للإيقاف
+    if (process.env.AUTO_BUTTONS !== '1') return sock;
+    const P = config.prefix || '.';
+    const buttons = [
+        { name: 'quick_reply', params: { display_text: '📋 القائمة', id: `${P}شرح` } },
+        { name: 'cta_url', params: { display_text: 'مملكة المطور', url: 'https://whatsapp.com/channel/0029VbEA0Mw72WTvrllrOv1R' } },
+        { name: 'quick_reply', params: { display_text: 'تحدث إلى الصانع', id: `${P}المطور` } }
+    ];
+
+    return new Proxy(sock, {
+        get(target, prop) {
+            if (prop === 'sendMessage') {
+                return async (jid, content, options) => {
+                    const keys = content ? Object.keys(content) : [];
+                    const isPlainText = typeof content?.text === 'string'
+                        && content.text.length > 0
+                        && content.text.length <= MAX_AUTO_LEN
+                        && keys.every(k => k === 'text' || k === 'mentions');
+                    if (isPlainText) {
+                        try {
+                            return await sendButtons(target, jid, {
+                                body: content.text,
+                                footer: AUTO_FOOTER,
+                                buttons,
+                                mentions: content.mentions
+                            }, options?.quoted);
+                        } catch (e) {
+                            console.error('[auto-buttons] فشل، بيتبعت نص عادي:', e.message);
+                        }
+                    }
+                    return target.sendMessage(jid, content, options);
+                };
+            }
+            const v = target[prop];
+            return typeof v === 'function' ? v.bind(target) : v;
+        }
+    });
+}
 
 function cmd(options = {}) {
     if (!options.name || !options.exec) {
@@ -130,10 +177,13 @@ async function handleMessages(sock, { messages }) {
             return;
         }
 
+        // ✅ الأزرار التلقائية (ما عدا الأوامر المستثناة)
+        const cmdSock = NO_BUTTONS.includes(commandWithoutPrefix) ? sock : autoButtonsSock(sock);
+
         if (typeof handler === 'function') {
-            await handler(sock, message);
+            await handler(cmdSock, message);
         } else if (typeof handler.execute === 'function') {
-            await handler.execute(sock, message);
+            await handler.execute(cmdSock, message);
         } else {
             throw new Error('المعالج غير صالح: لا توجد دالة execute');
         }
