@@ -7,12 +7,15 @@ const { isElite } = require('../haykala/elite');
 const { playSound } = require('../main');
 const { sendButtons } = require('../utils/buttons');
 
+let normalizeMessageContent = null;
+try { ({ normalizeMessageContent } = require('@whiskeysockets/baileys')); } catch (e) {}
+
 const commands = new Map();
 
 const AUTO_FOOTER = 'SAKAbot - الأقوى والأفضل دائماً';
 const MAX_AUTO_LEN = 1000;
 
-// ✅ خيارات كل أمر (هتظهر كأزرار تحت رده)
+// ✅ خيارات كل أمر (بتظهر كأزرار تحت رده)
 // text: اللي مكتوب على الزرار | cmd: الأمر اللي بيتنفذ (بدون النقطة)
 // target: true لو الأمر محتاج عضو (reply أو mention)
 const COMMAND_OPTIONS = {
@@ -20,13 +23,120 @@ const COMMAND_OPTIONS = {
         { text: 'المحذوف',       cmd: 'المحذوف',       target: true },
         { text: 'المحذوف ميديا', cmd: 'المحذوف ميديا', target: true }
     ]
-    // مثال لأمر تاني:
-    // 'اسم_الأمر': [
-    //     { text: 'الخيار الأول', cmd: 'اسم_الأمر خيار1' },
-    //     { text: 'الخيار التاني', cmd: 'اسم_الأمر خيار2' }
-    // ]
 };
 
+/* ---------- قراءة ضغطة الزرار بكل أشكالها ---------- */
+function extractButtonId(message) {
+    let m = message.message;
+    try { if (normalizeMessageContent) m = normalizeMessageContent(m) || m; } catch (e) {}
+    if (!m) return { id: '', interactive: false };
+
+    const ir = m.interactiveResponseMessage;
+    let id = '';
+    try {
+        if (ir?.nativeFlowResponseMessage?.paramsJson) {
+            const p = JSON.parse(ir.nativeFlowResponseMessage.paramsJson);
+            id = p.id || p.selectedId || p.row_id || '';
+        }
+    } catch (e) {}
+
+    id = id ||
+         m.buttonsResponseMessage?.selectedButtonId ||
+         m.templateButtonReplyMessage?.selectedId ||
+         m.listResponseMessage?.singleSelectReply?.selectedRowId || '';
+
+    return { id: String(id || ''), interactive: !!(ir || m.buttonsResponseMessage || m.templateButtonReplyMessage || m.listResponseMessage), raw: ir };
+}
+
+/* ---------- تحويل أزرار الأيام القديمة لأزرار حديثة (للألعاب وغيرها) ---------- */
+function convertLegacy(content) {
+    if (!content || typeof content !== 'object') return null;
+    const buttons = [];
+
+    if (Array.isArray(content.buttons)) {
+        for (const b of content.buttons.slice(0, 10)) {
+            const id = b?.buttonId || b?.id || '';
+            const text = b?.buttonText?.displayText || b?.text || id;
+            if (id) buttons.push({ name: 'quick_reply', params: { display_text: String(text), id: String(id) } });
+        }
+    }
+
+    if (Array.isArray(content.templateButtons)) {
+        for (const t of content.templateButtons.slice(0, 10)) {
+            if (t?.quickReplyButton) {
+                buttons.push({ name: 'quick_reply', params: {
+                    display_text: String(t.quickReplyButton.displayText || t.quickReplyButton.id || ''),
+                    id: String(t.quickReplyButton.id || '')
+                }});
+            } else if (t?.urlButton) {
+                buttons.push({ name: 'cta_url', params: {
+                    display_text: String(t.urlButton.displayText || 'رابط'),
+                    url: String(t.urlButton.url || '')
+                }});
+            }
+        }
+    }
+
+    if (Array.isArray(content.sections) && content.sections.length) {
+        buttons.push({ name: 'single_select', params: {
+            title: String(content.buttonText || 'اختر'),
+            sections: content.sections.map(s => ({
+                title: String(s.title || ''),
+                rows: (s.rows || []).map(r => ({
+                    title: String(r.title || ''),
+                    description: String(r.description || ''),
+                    id: String(r.rowId || r.id || r.title || '')
+                }))
+            }))
+        }});
+    }
+
+    if (!buttons.length) return null;
+    return {
+        body: String(content.text || content.caption || '\u200e'),
+        footer: String(content.footer || ''),
+        buttons,
+        mentions: content.mentions,
+        hasMedia: !!(content.image || content.video)
+    };
+}
+
+function patchLegacyButtons(sock) {
+    if (process.env.LEGACY_BUTTONS === '0') return;   // إيقاف من Railway: LEGACY_BUTTONS=0
+    if (!sock || sock.__legacyPatched) return;
+    sock.__legacyPatched = true;
+
+    const orig = sock.sendMessage.bind(sock);
+    sock.sendMessage = async (jid, content, options) => {
+        const conv = convertLegacy(content);
+        if (!conv) return orig(jid, content, options);
+
+        try {
+            if (conv.hasMedia) {
+                // الميديا تتبعت الأول بدون أزرار، وبعدها رسالة الأزرار
+                const { buttons, templateButtons, sections, footer, buttonText, ...rest } = content;
+                await orig(jid, rest, options);
+                return await sendButtons(sock, jid, {
+                    body: 'اختر من الأزرار 👇',
+                    footer: conv.footer,
+                    buttons: conv.buttons
+                }, options?.quoted);
+            }
+            return await sendButtons(sock, jid, {
+                body: conv.body,
+                footer: conv.footer,
+                buttons: conv.buttons,
+                mentions: conv.mentions
+            }, options?.quoted);
+        } catch (e) {
+            console.error('[legacy-buttons] فشل التحويل، بيتبعت النص بس:', e.message);
+            const { buttons, templateButtons, sections, buttonText, ...plain } = content;
+            return orig(jid, plain, options);
+        }
+    };
+}
+
+/* ---------- أزرار خيارات الأوامر ---------- */
 function autoButtonsSock(sock, commandName, targetDigits) {
     // تشغيل/إيقاف من Railway: AUTO_BUTTONS=1 للتشغيل، ومسحه للإيقاف
     if (process.env.AUTO_BUTTONS !== '1') return sock;
@@ -99,18 +209,20 @@ async function handleMessages(sock, { messages }) {
         message = messages[0];
         if (!message) return;
 
-        // ✅ قراءة ضغطات الأزرار (Native Flow / Buttons / List)
-        let buttonId = '';
-        try {
-            const ir = message.message?.interactiveResponseMessage;
-            if (ir?.nativeFlowResponseMessage?.paramsJson) {
-                buttonId = JSON.parse(ir.nativeFlowResponseMessage.paramsJson).id || '';
-            }
-        } catch (e) {}
+        // ✅ تحويل الأزرار القديمة (مرة واحدة)
+        patchLegacyButtons(sock);
 
-        const body = buttonId ||
-                     message.message?.buttonsResponseMessage?.selectedButtonId ||
-                     message.message?.listResponseMessage?.singleSelectReply?.selectedRowId ||
+        // ✅ قراءة ضغطات الأزرار
+        const btn = extractButtonId(message);
+        const currentPrefix = config.prefix;
+
+        if (btn.interactive && !btn.id) {
+            console.log('[BTN] ضغطة زرار من غير id:', JSON.stringify(btn.raw || {}).slice(0, 300));
+        } else if (btn.id && !btn.id.toLowerCase().startsWith(String(currentPrefix).toLowerCase())) {
+            console.log('[BTN] id بدون بريفكس (اتجاهل في الهاندلر):', btn.id);
+        }
+
+        const body = btn.id ||
                      message.message?.conversation ||
                      message.message?.extendedTextMessage?.text ||
                      message.message?.imageMessage?.caption ||
@@ -118,7 +230,6 @@ async function handleMessages(sock, { messages }) {
 
         if (!body) return;
 
-        const currentPrefix = config.prefix;
         if (!body.toLowerCase().startsWith(currentPrefix.toLowerCase())) return;
 
         const parts = body.slice(currentPrefix.length).trim().split(/\s+/);
