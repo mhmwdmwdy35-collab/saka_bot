@@ -179,6 +179,12 @@ async function startBot() {
                     logger.error('فشل تشغيل رادار المحذوفات:', e.message);
                 }
 
+                try {
+                    require('./plugins/مضادات').startListener(sock);
+                } catch (e) {
+                    logger.error('فشل تشغيل المضادات:', e.message);
+                }
+
                 listenToConsole(sock);
             }
 

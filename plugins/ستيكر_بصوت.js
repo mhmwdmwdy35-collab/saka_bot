@@ -11,12 +11,21 @@ const { proto, prepareWAMessageMedia, downloadMediaMessage, normalizeMessageCont
 const execFileAsync = promisify(execFile);
 
 const FFMPEG = process.env.FFMPEG_PATH || 'ffmpeg';
-const AUDIO_LIMIT_SEC = 25;
+const MAX_SEC = 10;                       // مدة الستيكر والصوت
 const MAX_STICKER_BYTES = 880 * 1024;
 
-const SCALE_FILTER =
-  'scale=512:512:force_original_aspect_ratio=decrease,format=rgba,' +
-  'pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000,setsar=1';
+// محاولات: نحافظ على الفريمات ونقلّل الجودة/الحجم الأول
+const ATTEMPTS = [
+  { fps: 15, q: 45, size: 512 },
+  { fps: 15, q: 32, size: 480 },
+  { fps: 15, q: 24, size: 420 },
+  { fps: 12, q: 20, size: 380 },
+  { fps: 10, q: 16, size: 340 }
+];
+
+const scaleFilter = (size) =>
+  `scale=${size}:${size}:force_original_aspect_ratio=decrease,format=rgba,` +
+  `pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000,setsar=1`;
 
 /* ---------- العثور على الفيديو (في الرسالة أو في الرد) ---------- */
 function findVideo(sock, msg) {
@@ -62,25 +71,25 @@ async function runFfmpeg(inputBuffer, inExt, outExt, args) {
 }
 
 async function videoToWebp(buffer) {
-  const attempts = [[10, 50], [8, 36], [6, 24], [5, 16]]; // [fps, quality]
-  let result = null;
-  for (const [fps, quality] of attempts) {
+  let last = null;
+  for (const a of ATTEMPTS) {
     const { data } = await runFfmpeg(buffer, 'mp4', 'webp', [
-      '-t', String(AUDIO_LIMIT_SEC),
-      '-vf', `fps=${fps},${SCALE_FILTER}`,
+      '-t', String(MAX_SEC),
+      '-vf', `fps=${a.fps},${scaleFilter(a.size)}`,
       '-c:v', 'libwebp',
       '-lossless', '0',
       '-compression_level', '6',
-      '-q:v', String(quality),
+      '-q:v', String(a.q),
       '-loop', '0',
       '-preset', 'picture',
-      '-an',
-      '-vsync', '0'
+      '-an'
     ]);
-    result = data;
-    if (data.length <= MAX_STICKER_BYTES) break;
+    last = data;
+    if (data.length <= MAX_STICKER_BYTES) return data;
   }
-  return result;
+  const err = new Error('TOO_BIG');
+  err.size = last?.length;
+  throw err;
 }
 
 function buildExif(pack, author) {
@@ -112,7 +121,7 @@ async function buildVoiceNote(sock, buffer, fallbackSec) {
   const { data, stderr } = await runFfmpeg(buffer, 'mp4', 'ogg', [
     '-vn',
     '-map', '0:a:0',
-    '-t', String(AUDIO_LIMIT_SEC),
+    '-t', String(MAX_SEC),
     '-af', 'aresample=48000:async=1:first_pts=0',
     '-c:a', 'libopus',
     '-b:a', '48k',
@@ -135,7 +144,7 @@ async function buildVoiceNote(sock, buffer, fallbackSec) {
     { upload: sock.waUploadToServer }
   );
 
-  audioMessage.seconds = Math.max(1, Math.min(AUDIO_LIMIT_SEC, Math.round(measured || fallbackSec || 5)));
+  audioMessage.seconds = Math.max(1, Math.min(MAX_SEC, Math.round(measured || fallbackSec || 5)));
   audioMessage.ptt = true;
   audioMessage.mimetype = 'audio/ogg; codecs=opus';
 
@@ -241,7 +250,7 @@ module.exports = {
     try {
       const video = findVideo(sock, msg);
       if (!video) {
-        return await reply('🎬 ابعت فيديو والكابشن الأمر، أو ارد على فيديو بالأمر.\n⏱️ بياخد أول ' + AUDIO_LIMIT_SEC + ' ثانية.');
+        return await reply('🎬 ابعت فيديو والكابشن الأمر، أو ارد على فيديو بالأمر.\n⏱️ بياخد أول ' + MAX_SEC + ' ثواني.');
       }
 
       await reply('⏳ جاري التحويل...');
@@ -274,10 +283,12 @@ module.exports = {
     } catch (err) {
       console.error('[ستيكر_بصوت] خطأ:', err);
       const msgText = String(err?.message || err);
-      if (/ENOENT|spawn/i.test(msgText)) {
+      if (/TOO_BIG/.test(msgText)) {
+        await reply('❌ الفيديو تقيل أو معقّد، جرّب مقطع أقصر أو أبسط.');
+      } else if (/ENOENT/i.test(msgText)) {
         await reply('❌ ffmpeg مش متسطب على السيرفر.');
       } else {
-        await reply('❌ حصل خطأ أثناء التحويل.');
+        await reply('❌ حصل خطأ أثناء التحويل:\n' + msgText.slice(0, 200));
       }
     }
   }
