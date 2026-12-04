@@ -9,21 +9,23 @@ const dataDir = process.env.DELETED_DIR || path.join(__dirname, '..', 'data');
 const mediaCacheDir = path.join(dataDir, 'media_cache');
 const deletedFile = path.join(dataDir, 'deletedMessages.json');
 const liveCacheFile = path.join(dataDir, 'liveCache.json');
+const revokedFile = path.join(dataDir, 'revokedIds.json');
 
 const WRAPPERS = ['ephemeralMessage', 'viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension', 'documentWithCaptionMessage'];
 const MAX_MEDIA_BYTES = 30 * 1024 * 1024;
 const MAX_LIVE = 1500;
+const MAX_REVOKED = 3000;
 
 try { fs.mkdirSync(mediaCacheDir, { recursive: true }); } catch (e) {}
 
-/* ---------- ملفات JSON (كتابة متزامنة عشان ما يحصلش تضارب) ---------- */
-function readJson(filePath) {
+/* ---------- ملفات JSON ---------- */
+function readJson(filePath, fallback = {}) {
     try {
-        if (!fs.existsSync(filePath)) return {};
+        if (!fs.existsSync(filePath)) return fallback;
         const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-        return (typeof parsed === 'object' && parsed !== null) ? parsed : {};
+        return (typeof parsed === 'object' && parsed !== null) ? parsed : fallback;
     } catch (e) {
-        return {};
+        return fallback;
     }
 }
 
@@ -47,6 +49,17 @@ function scheduleLiveSave() {
         writeJson(liveCacheFile, liveCache);
     }, 3000);
 }
+
+// أرقام الرسايل اللي اتسجلت كمحذوفة (عشان ما تتسجلش تاني لو الحدث اتكرر)
+const revokedList = readJson(revokedFile, []);
+const revoked = new Set(Array.isArray(revokedList) ? revokedList : []);
+function markRevoked(id) {
+    revoked.add(id);
+    writeJson(revokedFile, [...revoked].slice(-MAX_REVOKED));
+}
+
+// تحميلات الميديا الجارية (عشان نستناها لو الرسالة اتمسحت بسرعة)
+const pending = new Map();
 
 /* ---------- تنظيف الميديا القديمة (كل ساعة، أكتر من 72 ساعة) ---------- */
 function purgeOldMedia() {
@@ -96,9 +109,16 @@ async function downloadBuffer(media) {
 }
 
 /* ---------- تسجيل الرسالة المحذوفة ---------- */
-function saveDeleted(msgId) {
+async function saveDeleted(msgId) {
+    if (!msgId || revoked.has(msgId)) return;     // اتسجلت قبل كده
     const cached = liveCache[msgId];
     if (!cached) return;
+
+    markRevoked(msgId);                           // نعلّم فوراً عشان الأحداث المكررة
+
+    // لو الميديا لسه بتتحمّل، استنى (لحد 8 ثواني)
+    const p = pending.get(msgId);
+    if (p) await Promise.race([p, new Promise(r => setTimeout(r, 8000))]);
 
     delete liveCache[msgId];
     scheduleLiveSave();
@@ -109,6 +129,7 @@ function saveDeleted(msgId) {
 
     let list = deletedData[cached.chatId][cached.storageKey];
     list.push({
+        id: msgId,
         type: cached.type,
         content: cached.content,
         mediaFileName: cached.mediaFileName,
@@ -122,20 +143,24 @@ function saveDeleted(msgId) {
     deletedData[cached.chatId][cached.storageKey] = list;
 
     writeJson(deletedFile, deletedData);
-    console.log(`[رادار] تم تسجيل رسالة محذوفة من ${cached.storageKey}`);
+    console.log(`[رادار] تم تسجيل رسالة محذوفة من ${cached.storageKey}${cached.mediaFileName ? ' (مع ميديا)' : ''}`);
 }
 
-async function handleIncoming(m) {
+async function handleIncoming(m, type) {
     // رسالة حذف (REVOKE)
     const revoke = m?.message?.protocolMessage;
     if (revoke && (revoke.type === 0 || revoke.type === 'REVOKE') && revoke.key?.id) {
-        saveDeleted(revoke.key.id);
+        await saveDeleted(revoke.key.id);
         return;
     }
 
+    // نخزّن الرسايل الجديدة بس (مش اللي بتتبعت تاني من السجل القديم)
+    if (type && type !== 'notify') return;
     if (!m?.message || m.key?.fromMe) return;
     const chatId = m.key.remoteJid;
     if (!chatId || !chatId.endsWith('@g.us')) return;
+    const id = m.key.id;
+    if (!id || revoked.has(id) || liveCache[id]) return;
 
     const rawSender = m.key.participant || m.participant || chatId;
     const senderClean = rawSender.split('@')[0].split(':')[0];
@@ -165,43 +190,56 @@ async function handleIncoming(m) {
         time: new Date().toLocaleString('ar-EG', { timeZone: 'Africa/Cairo' })
     };
 
-    liveCache[m.key.id] = entry;
+    liveCache[id] = entry;
     const keys = Object.keys(liveCache);
     if (keys.length > MAX_LIVE) delete liveCache[keys[0]];
     scheduleLiveSave();
 
-    if (media && Number(media.obj.fileLength || 0) <= MAX_MEDIA_BYTES) {
-        try {
-            const buffer = await downloadBuffer(media);
-            if (buffer) {
-                const fileName = `elite_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.bin`;
-                fs.writeFileSync(path.join(mediaCacheDir, fileName), buffer);
-                entry.mediaFileName = fileName;
-                scheduleLiveSave();
-            }
-        } catch (e) {}
+    if (media) {
+        // حجم الملف ممكن يجي كـ Long مش رقم، فنحوّله كنص الأول
+        const size = Number(String(media.obj.fileLength ?? 0)) || 0;
+        if (size <= MAX_MEDIA_BYTES) {
+            const job = (async () => {
+                try {
+                    const buffer = await downloadBuffer(media);
+                    if (buffer) {
+                        const fileName = `elite_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.bin`;
+                        fs.writeFileSync(path.join(mediaCacheDir, fileName), buffer);
+                        entry.mediaFileName = fileName;
+                        scheduleLiveSave();
+                    }
+                } catch (e) {
+                    console.error('[رادار] فشل تحميل الميديا:', media.type, e.message);
+                } finally {
+                    pending.delete(id);
+                }
+            })();
+            pending.set(id, job);
+        }
     }
 }
 
 /* ---------- تشغيل المراقبة (مرة واحدة لكل اتصال) ---------- */
 function startListener(sock) {
-    if (!sock?.ev) return;
-    globalThis.__radarSocks = globalThis.__radarSocks || new WeakSet();
-    if (globalThis.__radarSocks.has(sock)) return;
-    globalThis.__radarSocks.add(sock);
+    const ev = sock?.ev;
+    if (!ev) return;
+    // بنعرّف الاتصال من الـ ev (مش من sock) عشان النسخ المعدّلة من sock ما تسجّلش تاني
+    globalThis.__radarEvs = globalThis.__radarEvs || new WeakSet();
+    if (globalThis.__radarEvs.has(ev)) return;
+    globalThis.__radarEvs.add(ev);
 
-    sock.ev.on('messages.upsert', async ({ messages }) => {
+    ev.on('messages.upsert', async ({ messages, type }) => {
         for (const m of messages || []) {
-            try { await handleIncoming(m); } catch (e) { console.error('[رادار]', e.message); }
+            try { await handleIncoming(m, type); } catch (e) { console.error('[رادار]', e.message); }
         }
     });
 
-    sock.ev.on('messages.update', (updates) => {
+    ev.on('messages.update', async (updates) => {
         for (const u of updates || []) {
             try {
                 const stub = u.update?.messageStubType;
-                const revoked = stub === 1 || stub === 'REVOKE' || u.update?.message === null;
-                if (revoked && u.key?.id) saveDeleted(u.key.id);
+                const isRevoked = stub === 1 || stub === 'REVOKE' || u.update?.message === null;
+                if (isRevoked && u.key?.id) await saveDeleted(u.key.id);
             } catch (e) {}
         }
     });
@@ -231,8 +269,9 @@ module.exports = {
 
             const fullText = msg.message?.conversation || msg.message?.extendedTextMessage?.text || '';
             const cleanText = fullText.trim();
-            const isMediaRequest = cleanText.includes('ميديا') || args?.some(a => a.toLowerCase().includes('ميديا'));
-            const isDeleteAction = cleanText.includes('حذف') || args?.some(a => a.toLowerCase().includes('حذف'));
+            const argList = msg.args || args || [];
+            const isMediaRequest = cleanText.includes('ميديا') || argList.some(a => String(a).toLowerCase().includes('ميديا'));
+            const isDeleteAction = cleanText.includes('حذف') || argList.some(a => String(a).toLowerCase().includes('حذف'));
 
             let targetRaw = '';
             const context = msg.message?.extendedTextMessage?.contextInfo;
@@ -240,8 +279,8 @@ module.exports = {
                 if (context.participant) targetRaw = context.participant;
                 else if (context.mentionedJid?.length > 0) targetRaw = context.mentionedJid[0];
             }
-            if (!targetRaw && args && args.length > 0) {
-                const possibleNum = args.find(a => a.match(/^\d+$/));
+            if (!targetRaw && argList.length > 0) {
+                const possibleNum = argList.find(a => String(a).match(/^\d+$/));
                 if (possibleNum) targetRaw = possibleNum;
             }
 
@@ -355,8 +394,17 @@ module.exports = {
                 return;
             }
 
-            // استرجاع النصوص
-            const textMessages = userMessages.filter(i => i.content && !i.mediaFileName).slice(-30);
+            // استرجاع النصوص (من غير تكرار، حتى لو السجل القديم فيه تكرار)
+            const seenText = new Set();
+            const textMessages = userMessages
+                .filter(i => i.content && !i.mediaFileName)
+                .filter(i => {
+                    const k = `${i.id || ''}|${i.content}|${i.time}`;
+                    if (seenText.has(k)) return false;
+                    seenText.add(k);
+                    return true;
+                })
+                .slice(-30);
 
             let summary = `╔══════════════════════╗\n`;
             summary += `   🎯 *سجل الرسائل المحذوفة* 🎯\n`;
