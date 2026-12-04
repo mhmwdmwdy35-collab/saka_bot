@@ -175,6 +175,9 @@ async function handleIncoming(m, type) {
                     c.videoMessage?.caption ||
                     c.documentMessage?.caption || '';
 
+    if (process.env.RADAR_DEBUG === '1' && !content) {
+        console.log('[رادار-تشخيص] خارجي:', Object.keys(m.message || {}).join(','), '| داخلي:', Object.keys(c).join(','), '| ميديا:', media ? media.type : 'لا');
+    }
     if (!media && !content) return;
 
     const entry = {
