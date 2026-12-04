@@ -176,7 +176,9 @@ async function handleIncoming(m, type) {
                     c.documentMessage?.caption || '';
 
     if (process.env.RADAR_DEBUG === '1' && !content) {
-        console.log('[رادار-تشخيص] خارجي:', Object.keys(m.message || {}).join(','), '| داخلي:', Object.keys(c).join(','), '| ميديا:', media ? media.type : 'لا');
+        let raw = '';
+        try { raw = JSON.stringify(m.message, (k, v) => (v && v.type === 'Buffer') ? '[buf]' : v).slice(0, 1500); } catch (e) {}
+        console.log('[رادار-تشخيص] خارجي:', Object.keys(m.message || {}).join(','), '| خام:', raw);
     }
     if (!media && !content) return;
 
