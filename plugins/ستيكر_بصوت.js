@@ -13,26 +13,34 @@ const execFileAsync = promisify(execFile);
 /* ================= الإعدادات (غيّر منها براحتك) ================= */
 const FFMPEG = process.env.FFMPEG_PATH || 'ffmpeg';
 const FPS = 25;                         // فريمات الستيكر (ثابتة ومش بتقل)
-const STICKER_MAX_SEC = 30;             // أقصى مدة للستيكر
+const STICKER_MAX_SEC = 30;             // أقصى مدة للستيكر (الفيديو الأطول بيتاخد أول 30 ثانية)
 const AUDIO_SEC = 30;                   // أقصى مدة للصوت
 const AUDIO_MATCHES_STICKER = false;    // true = الصوت بنفس مدة الستيكر لو اتقصّ
+const CROP_SQUARE = true;               // true = قص مربع من النص | false = الفيديو كامل بحواف شفافة
+const ALLOW_TRIM_LAST_RESORT = true;    // لو مفيش حل تاني: قصّر أقل قدر ممكن بدل ما يفشل
 const MAX_STICKER_BYTES = 880 * 1024;
-const FFMPEG_TIMEOUT = 180000;          // أقصى وقت للتحويل الواحد (3 دقايق)
+const FFMPEG_TIMEOUT = 240000;          // أقصى وقت للتحويل الواحد (4 دقايق)
 const PROBE_SEC = 4;                    // مقطع القياس السريع
+const SAFETY = 1.15;                    // هامش أمان على تقدير الحجم
 
-// من الأحسن للأسوأ: بنقلّل الجودة والدقة قبل ما نقصّر المدة (الفريمات ثابتة)
+// من الأحسن للأسوأ: الجودة والدقة بتقل، والفريمات والمدة ثابتين
 const TIERS = [
-  { q: 50, size: 512 },
-  { q: 38, size: 512 },
-  { q: 28, size: 480 },
-  { q: 20, size: 448 },
-  { q: 14, size: 416 },
-  { q: 10, size: 384 }
+  { q: 60, size: 512 },
+  { q: 45, size: 512 },
+  { q: 32, size: 512 },
+  { q: 24, size: 480 },
+  { q: 16, size: 416 },
+  { q: 12, size: 384 },
+  { q: 8,  size: 320 },
+  { q: 5,  size: 256 },
+  { q: 3,  size: 224 },
+  { q: 2,  size: 192 }
 ];
 
-const scaleFilter = (size) =>
-  `scale=${size}:${size}:force_original_aspect_ratio=decrease,format=rgba,` +
-  `pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000,setsar=1`;
+const vf = (size) => CROP_SQUARE
+  ? `fps=${FPS},scale=${size}:${size}:force_original_aspect_ratio=increase,crop=${size}:${size},format=yuv420p,setsar=1`
+  : `fps=${FPS},scale=${size}:${size}:force_original_aspect_ratio=decrease,format=rgba,` +
+    `pad=${size}:${size}:(ow-iw)/2:(oh-ih)/2:color=#00000000,setsar=1`;
 
 /* ---------- العثور على الفيديو (في الرسالة أو في الرد) ---------- */
 function findVideo(sock, msg) {
@@ -78,10 +86,12 @@ async function runFfmpeg(inputBuffer, inExt, outExt, args) {
   }
 }
 
-async function encodeWebp(buffer, tier, sec) {
-  const { data } = await runFfmpeg(buffer, 'mp4', 'webp', [
+async function encodeWebp(buffer, tier, sec, start = 0) {
+  const args = [];
+  if (start > 0) args.push('-ss', String(start));
+  args.push(
     '-t', String(sec),
-    '-vf', `fps=${FPS},${scaleFilter(tier.size)}`,
+    '-vf', vf(tier.size),
     '-c:v', 'libwebp',
     '-lossless', '0',
     '-compression_level', '6',
@@ -89,43 +99,54 @@ async function encodeWebp(buffer, tier, sec) {
     '-loop', '0',
     '-preset', 'picture',
     '-an'
-  ]);
+  );
+  const { data } = await runFfmpeg(buffer, 'mp4', 'webp', args);
   return data;
 }
 
-// الفريمات ثابتة: نقلّل الجودة الأول، وبعدين نقصّر المدة لأطول مدة بتنزل في الحجم
+// المدة والفريمات ثابتين: الجودة والدقة هما اللي بيقلوا لحد ما الحجم ينزل
 async function videoToWebp(buffer, clipSec) {
-  const target = Math.max(1, Math.min(STICKER_MAX_SEC, Math.floor(clipSec) || STICKER_MAX_SEC));
+  const target = clipSec > 0 ? Math.min(STICKER_MAX_SEC, Math.ceil(clipSec)) : STICKER_MAX_SEC;
   const probeSec = Math.min(PROBE_SEC, target);
+  const probeStart = Math.max(0, Math.floor(target / 2 - probeSec / 2));   // قياس من نص المقطع
 
-  let tier = TIERS[TIERS.length - 1];
-  let sec = target;
-  let found = false;
-  let lastBps = null;
-
+  // معدل الحجم (بايت/ثانية) لكل درجة جودة
+  const bps = [];
   for (const t of TIERS) {
-    const probe = await encodeWebp(buffer, t, probeSec);
-    const bps = probe.length / probeSec;            // بايت في الثانية
-    lastBps = bps;
-    if (bps * target * 1.1 <= MAX_STICKER_BYTES) {   // هتنزل في الحجم بالمدة الكاملة
-      tier = t; sec = target; found = true;
-      break;
+    const probe = await encodeWebp(buffer, t, probeSec, probeStart);
+    bps.push(probe.length / probeSec);
+  }
+
+  let idx = bps.findIndex(b => b * target * SAFETY <= MAX_STICKER_BYTES);
+  if (idx < 0) idx = TIERS.length - 1;
+
+  let lastSize = 0;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const data = await encodeWebp(buffer, TIERS[idx], target, 0);
+    if (data.length <= MAX_STICKER_BYTES) return { data, sec: target, idx, target };
+    lastSize = data.length;
+
+    const corr = data.length / (bps[idx] * target);         // تصحيح التقدير بالحجم الحقيقي
+    let next = -1;
+    for (let i = idx + 1; i < TIERS.length; i++) {
+      if (bps[i] * target * corr * 1.05 <= MAX_STICKER_BYTES) { next = i; break; }
     }
+    if (next < 0) {
+      if (idx === TIERS.length - 1) break;                  // وصلنا لأقل جودة وفاضل كبير
+      next = TIERS.length - 1;
+    }
+    idx = next;
   }
 
-  if (!found) {
-    tier = TIERS[TIERS.length - 1];
-    sec = Math.floor(MAX_STICKER_BYTES / (lastBps * 1.15));
-    if (sec < 1) throw Object.assign(new Error('TOO_BIG'), { size: Math.round(lastBps) });
-    sec = Math.min(sec, target);
-  }
-
-  // التحويل النهائي + تصحيح لو الحجم لسه كبير (أقصى 3 محاولات)
-  for (let i = 0; i < 3; i++) {
-    const data = await encodeWebp(buffer, tier, sec);
-    if (data.length <= MAX_STICKER_BYTES) return { data, sec, tier, target };
-    sec = Math.floor(sec * (MAX_STICKER_BYTES / data.length) * 0.9);
-    if (sec < 1) break;
+  // حل أخير: قصّر المدة بأقل قدر ممكن (الفريمات والجودة الأقل زي ما هم)
+  if (ALLOW_TRIM_LAST_RESORT && lastSize > 0) {
+    const lastIdx = TIERS.length - 1;
+    let sec = Math.floor(target * (MAX_STICKER_BYTES / lastSize) * 0.92);
+    for (let i = 0; i < 2 && sec >= 1; i++) {
+      const data = await encodeWebp(buffer, TIERS[lastIdx], sec, 0);
+      if (data.length <= MAX_STICKER_BYTES) return { data, sec, idx: lastIdx, target };
+      sec = Math.floor(sec * (MAX_STICKER_BYTES / data.length) * 0.9);
+    }
   }
   throw new Error('TOO_BIG');
 }
@@ -152,7 +173,7 @@ async function buildSticker(videoBuffer, clipSec) {
   const img = new WebP.Image();
   await img.load(r.data);
   img.exif = buildExif('SAKAbot', 'SAKA');
-  return { buffer: await img.save(null), sec: r.sec, target: r.target, tier: r.tier };
+  return { buffer: await img.save(null), sec: r.sec, target: r.target, idx: r.idx };
 }
 
 async function buildVoiceNote(sock, buffer, fallbackSec, maxSec) {
@@ -288,7 +309,7 @@ module.exports = {
     try {
       const video = findVideo(sock, msg);
       if (!video) {
-        return await reply(`🎬 ابعت فيديو والكابشن الأمر، أو ارد على فيديو بالأمر.\n⏱️ بياخد لحد ${STICKER_MAX_SEC} ثانية (الستيكر ممكن يتقصّر حسب الحجم).`);
+        return await reply(`🎬 ابعت فيديو والكابشن الأمر، أو ارد على فيديو بالأمر.\n⏱️ بياخد لحد ${STICKER_MAX_SEC} ثانية (${FPS} فريم) ويقصّه مربع، والجودة هي اللي بتتضحّى لو الفيديو تقيل.`);
       }
 
       await reply('⏳ جاري التحويل... (المقاطع الطويلة بتاخد وقت)');
@@ -320,14 +341,18 @@ module.exports = {
         await sock.sendMessage(jid, { audio: voice.rawAudio, mimetype: 'audio/ogg; codecs=opus', ptt: true }, { quoted: msg });
       }
 
+      const notes = [];
       if (sticker.sec < sticker.target) {
-        await reply(`ℹ️ الستيكر اتقصّ لـ ${sticker.sec} ثانية بسبب حد حجم واتساب (${FPS} فريم ثابتة)، والصوت ${voice.audioMessage.seconds} ثانية.`);
+        notes.push(`⚠️ الستيكر اتقصّ لـ ${sticker.sec} ثانية (من ${sticker.target}) لأن الفيديو معقّد حتى بأقل جودة. والصوت ${voice.audioMessage.seconds} ثانية.`);
+      } else if (sticker.idx >= 3) {
+        notes.push(`ℹ️ الجودة اتخفّضت (درجة ${sticker.idx + 1}/${TIERS.length}) عشان المدة كاملة والـ ${FPS} فريم يفضلوا.`);
       }
+      if (notes.length) await reply(notes.join('\n'));
     } catch (err) {
       console.error('[ستيكر_بصوت] خطأ:', err);
       const msgText = String(err?.message || err);
       if (/TOO_BIG/.test(msgText)) {
-        await reply('❌ الفيديو معقّد جداً ومش هينزل في حد الحجم، جرّب مقطع أبسط.');
+        await reply('❌ الفيديو معقّد جداً ومش هينزل في حد الحجم حتى بأقل جودة، جرّب مقطع أبسط.');
       } else if (err?.killed || /timed? ?out|SIGTERM/i.test(msgText)) {
         await reply('❌ التحويل أخد وقت أطول من المسموح، جرّب مقطع أقصر.');
       } else if (/ENOENT/i.test(msgText)) {
