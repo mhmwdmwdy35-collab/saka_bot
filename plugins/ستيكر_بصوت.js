@@ -13,17 +13,18 @@ const execFileAsync = promisify(execFile);
 /* ================= الإعدادات (غيّر منها براحتك) ================= */
 const FFMPEG = process.env.FFMPEG_PATH || 'ffmpeg';
 const FPS = 25;                         // فريمات الستيكر (ثابتة ومش بتقل)
-const STICKER_MAX_SEC = 30;             // أقصى مدة للستيكر (الفيديو الأطول بيتاخد أول 30 ثانية)
+const STICKER_MAX_SEC = 30;             // أقصى مدة للستيكر
 const AUDIO_SEC = 30;                   // أقصى مدة للصوت
 const AUDIO_MATCHES_STICKER = false;    // true = الصوت بنفس مدة الستيكر لو اتقصّ
-const CROP_SQUARE = true;               // true = قص مربع من النص | false = الفيديو كامل بحواف شفافة
+const REMOVE_BORDERS = true;            // إزالة الحواف السودا
+const MAX_RATIO = 4 / 3;                // أقصى نسبة (الضلع الأطول ÷ الأقصر): 1 = مربع دايماً، 1.333 = لحد 4:3
 const ALLOW_TRIM_LAST_RESORT = true;    // لو مفيش حل تاني: قصّر أقل قدر ممكن بدل ما يفشل
 const MAX_STICKER_BYTES = 880 * 1024;
 const FFMPEG_TIMEOUT = 240000;          // أقصى وقت للتحويل الواحد (4 دقايق)
 const PROBE_SEC = 4;                    // مقطع القياس السريع
 const SAFETY = 1.15;                    // هامش أمان على تقدير الحجم
 
-// من الأحسن للأسوأ: الجودة والدقة بتقل، والفريمات والمدة ثابتين
+// الجودة والدقة (الضلع الأطول) بتقل، والفريمات والمدة ثابتين
 const TIERS = [
   { q: 60, size: 512 },
   { q: 45, size: 512 },
@@ -37,10 +38,85 @@ const TIERS = [
   { q: 2,  size: 192 }
 ];
 
-const vf = (size) => CROP_SQUARE
-  ? `fps=${FPS},scale=${size}:${size}:force_original_aspect_ratio=increase,crop=${size}:${size},format=yuv420p,setsar=1`
-  : `fps=${FPS},scale=${size}:${size}:force_original_aspect_ratio=decrease,format=rgba,` +
-    `pad=${size}:${size}:(ow-iw)/2:(oh-ih)/2:color=#00000000,setsar=1`;
+/* ---------- ffmpeg ---------- */
+async function runFfmpeg(inputBuffer, inExt, outExt, args) {
+  const tag = crypto.randomBytes(6).toString('hex');
+  const src = nodePath.join(nodeOs.tmpdir(), `ss_${tag}.${inExt}`);
+  const dst = nodePath.join(nodeOs.tmpdir(), `ss_${tag}_out.${outExt}`);
+  try {
+    await fsp.writeFile(src, inputBuffer);
+    const { stderr } = await execFileAsync(FFMPEG, ['-y', '-i', src, ...args, dst], {
+      maxBuffer: 32 * 1024 * 1024,
+      timeout: FFMPEG_TIMEOUT
+    });
+    return { data: await fsp.readFile(dst), stderr };
+  } finally {
+    await fsp.unlink(src).catch(() => {});
+    await fsp.unlink(dst).catch(() => {});
+  }
+}
+
+// تحليل من غير ملف ناتج (بيرجّع stderr)
+async function analyzeFfmpeg(inputBuffer, args) {
+  const tag = crypto.randomBytes(6).toString('hex');
+  const src = nodePath.join(nodeOs.tmpdir(), `an_${tag}.mp4`);
+  try {
+    await fsp.writeFile(src, inputBuffer);
+    const { stderr } = await execFileAsync(FFMPEG, ['-hide_banner', '-nostats', '-i', src, ...args, '-f', 'null', '-'], {
+      maxBuffer: 32 * 1024 * 1024,
+      timeout: 60000
+    });
+    return stderr;
+  } finally {
+    await fsp.unlink(src).catch(() => {});
+  }
+}
+
+/* ---------- تحليل الفيديو: إزالة الحواف + تحديد الشكل النهائي ---------- */
+// بيرجّع: { crop: 'cw:ch:x:y' | null, w, h } = المنطقة اللي هتفضل من الفيديو بعد إزالة الحواف والقص للنسبة
+async function planCrop(buffer, sec) {
+  const stderr = await analyzeFfmpeg(buffer, [
+    '-t', String(Math.min(Math.max(sec, 1), 20)),
+    '-vf', REMOVE_BORDERS ? 'fps=2,showinfo,cropdetect=limit=24:round=2:reset=0' : 'fps=2,showinfo'
+  ]);
+
+  const dim = stderr.match(/\ss:(\d+)x(\d+)/);
+  if (!dim) return { crop: null };
+  const W = +dim[1], H = +dim[2];
+
+  // 1) المنطقة بعد إزالة الحواف السودا
+  let x = 0, y = 0, w = W, h = H;
+  if (REMOVE_BORDERS) {
+    const crops = [...stderr.matchAll(/crop=(\d+):(\d+):(\d+):(\d+)/g)];
+    if (crops.length) {
+      const last = crops[crops.length - 1];
+      const cw = +last[1], ch = +last[2], cx = +last[3], cy = +last[4];
+      const removes = (W - cw >= 8) || (H - ch >= 8);
+      const sane = (cw * ch) / (W * H) >= 0.3;                 // مش بيشيل معظم الصورة
+      if (removes && sane && cw >= 32 && ch >= 32) { w = cw; h = ch; x = cx; y = cy; }
+    }
+  }
+
+  // 2) لو المستطيل أطول من النسبة المسموحة: نقص من النص (مش بنحوله لمربع)
+  if (w >= h && w / h > MAX_RATIO) {
+    const nw = Math.round(h * MAX_RATIO / 2) * 2;
+    x += Math.floor((w - nw) / 2); w = nw;
+  } else if (h > w && h / w > MAX_RATIO) {
+    const nh = Math.round(w * MAX_RATIO / 2) * 2;
+    y += Math.floor((h - nh) / 2); h = nh;
+  }
+  w -= w % 2; h -= h % 2;
+
+  if (w === W && h === H) return { crop: null };
+  return { crop: `crop=${w}:${h}:${x}:${y}` };
+}
+
+// الضلع الأطول = size، والتاني متناسب
+const scaleExpr = (size) =>
+  `scale=w='if(gte(iw,ih),${size},-2)':h='if(gte(iw,ih),-2,${size})':flags=lanczos`;
+
+const vf = (size, crop) => [`fps=${FPS}`, crop, scaleExpr(size), 'format=yuv420p', 'setsar=1']
+  .filter(Boolean).join(',');
 
 /* ---------- العثور على الفيديو (في الرسالة أو في الرد) ---------- */
 function findVideo(sock, msg) {
@@ -68,30 +144,13 @@ function findVideo(sock, msg) {
   return null;
 }
 
-/* ---------- ffmpeg ---------- */
-async function runFfmpeg(inputBuffer, inExt, outExt, args) {
-  const tag = crypto.randomBytes(6).toString('hex');
-  const src = nodePath.join(nodeOs.tmpdir(), `ss_${tag}.${inExt}`);
-  const dst = nodePath.join(nodeOs.tmpdir(), `ss_${tag}_out.${outExt}`);
-  try {
-    await fsp.writeFile(src, inputBuffer);
-    const { stderr } = await execFileAsync(FFMPEG, ['-y', '-i', src, ...args, dst], {
-      maxBuffer: 32 * 1024 * 1024,
-      timeout: FFMPEG_TIMEOUT
-    });
-    return { data: await fsp.readFile(dst), stderr };
-  } finally {
-    await fsp.unlink(src).catch(() => {});
-    await fsp.unlink(dst).catch(() => {});
-  }
-}
-
-async function encodeWebp(buffer, tier, sec, start = 0) {
+/* ---------- التحويل ---------- */
+async function encodeWebp(buffer, tier, sec, start, crop) {
   const args = [];
   if (start > 0) args.push('-ss', String(start));
   args.push(
     '-t', String(sec),
-    '-vf', vf(tier.size),
+    '-vf', vf(tier.size, crop),
     '-c:v', 'libwebp',
     '-lossless', '0',
     '-compression_level', '6',
@@ -105,15 +164,14 @@ async function encodeWebp(buffer, tier, sec, start = 0) {
 }
 
 // المدة والفريمات ثابتين: الجودة والدقة هما اللي بيقلوا لحد ما الحجم ينزل
-async function videoToWebp(buffer, clipSec) {
+async function videoToWebp(buffer, clipSec, crop) {
   const target = clipSec > 0 ? Math.min(STICKER_MAX_SEC, Math.ceil(clipSec)) : STICKER_MAX_SEC;
   const probeSec = Math.min(PROBE_SEC, target);
-  const probeStart = Math.max(0, Math.floor(target / 2 - probeSec / 2));   // قياس من نص المقطع
+  const probeStart = Math.max(0, Math.floor(target / 2 - probeSec / 2));
 
-  // معدل الحجم (بايت/ثانية) لكل درجة جودة
   const bps = [];
   for (const t of TIERS) {
-    const probe = await encodeWebp(buffer, t, probeSec, probeStart);
+    const probe = await encodeWebp(buffer, t, probeSec, probeStart, crop);
     bps.push(probe.length / probeSec);
   }
 
@@ -122,28 +180,28 @@ async function videoToWebp(buffer, clipSec) {
 
   let lastSize = 0;
   for (let attempt = 0; attempt < 3; attempt++) {
-    const data = await encodeWebp(buffer, TIERS[idx], target, 0);
+    const data = await encodeWebp(buffer, TIERS[idx], target, 0, crop);
     if (data.length <= MAX_STICKER_BYTES) return { data, sec: target, idx, target };
     lastSize = data.length;
 
-    const corr = data.length / (bps[idx] * target);         // تصحيح التقدير بالحجم الحقيقي
+    const corr = data.length / (bps[idx] * target);
     let next = -1;
     for (let i = idx + 1; i < TIERS.length; i++) {
       if (bps[i] * target * corr * 1.05 <= MAX_STICKER_BYTES) { next = i; break; }
     }
     if (next < 0) {
-      if (idx === TIERS.length - 1) break;                  // وصلنا لأقل جودة وفاضل كبير
+      if (idx === TIERS.length - 1) break;
       next = TIERS.length - 1;
     }
     idx = next;
   }
 
-  // حل أخير: قصّر المدة بأقل قدر ممكن (الفريمات والجودة الأقل زي ما هم)
+  // حل أخير: قصّر المدة بأقل قدر ممكن
   if (ALLOW_TRIM_LAST_RESORT && lastSize > 0) {
     const lastIdx = TIERS.length - 1;
     let sec = Math.floor(target * (MAX_STICKER_BYTES / lastSize) * 0.92);
     for (let i = 0; i < 2 && sec >= 1; i++) {
-      const data = await encodeWebp(buffer, TIERS[lastIdx], sec, 0);
+      const data = await encodeWebp(buffer, TIERS[lastIdx], sec, 0, crop);
       if (data.length <= MAX_STICKER_BYTES) return { data, sec, idx: lastIdx, target };
       sec = Math.floor(sec * (MAX_STICKER_BYTES / data.length) * 0.9);
     }
@@ -169,11 +227,20 @@ function buildExif(pack, author) {
 }
 
 async function buildSticker(videoBuffer, clipSec) {
-  const r = await videoToWebp(videoBuffer, clipSec);
+  const target = clipSec > 0 ? Math.min(STICKER_MAX_SEC, Math.ceil(clipSec)) : STICKER_MAX_SEC;
+
+  let plan = { crop: null };
+  try {
+    plan = await planCrop(videoBuffer, target);
+  } catch (e) {
+    console.error('[ستيكر_بصوت] فشل تحليل الحواف:', e.message);
+  }
+
+  const r = await videoToWebp(videoBuffer, clipSec, plan.crop);
   const img = new WebP.Image();
   await img.load(r.data);
   img.exif = buildExif('SAKAbot', 'SAKA');
-  return { buffer: await img.save(null), sec: r.sec, target: r.target, idx: r.idx };
+  return { buffer: await img.save(null), sec: r.sec, target: r.target, idx: r.idx, cropped: !!plan.crop };
 }
 
 async function buildVoiceNote(sock, buffer, fallbackSec, maxSec) {
@@ -309,7 +376,7 @@ module.exports = {
     try {
       const video = findVideo(sock, msg);
       if (!video) {
-        return await reply(`🎬 ابعت فيديو والكابشن الأمر، أو ارد على فيديو بالأمر.\n⏱️ بياخد لحد ${STICKER_MAX_SEC} ثانية (${FPS} فريم) ويقصّه مربع، والجودة هي اللي بتتضحّى لو الفيديو تقيل.`);
+        return await reply(`🎬 ابعت فيديو والكابشن الأمر، أو ارد على فيديو بالأمر.\n⏱️ بياخد لحد ${STICKER_MAX_SEC} ثانية (${FPS} فريم)، بيشيل الحواف السودا، والستيكر مربع أو مستطيل (مش رفيع)، والجودة هي اللي بتتضحّى لو الفيديو تقيل.`);
       }
 
       await reply('⏳ جاري التحويل... (المقاطع الطويلة بتاخد وقت)');
@@ -335,13 +402,13 @@ module.exports = {
       try {
         await sendAudioSticker(sock, jid, sticker.buffer, voice.audioMessage);
       } catch (e) {
-        // لو فشلت: ستيكر عادي + الصوت لوحده عشان الأمر ما يقفش
         console.error('[ستيكر_بصوت] فشل الستيكر الصوتي، بديل:', e.message);
         await sock.sendMessage(jid, { sticker: sticker.buffer }, { quoted: msg });
         await sock.sendMessage(jid, { audio: voice.rawAudio, mimetype: 'audio/ogg; codecs=opus', ptt: true }, { quoted: msg });
       }
 
       const notes = [];
+      if (sticker.cropped) notes.push('🧹 تم تعديل الإطار (إزالة الحواف أو ضبط النسبة).');
       if (sticker.sec < sticker.target) {
         notes.push(`⚠️ الستيكر اتقصّ لـ ${sticker.sec} ثانية (من ${sticker.target}) لأن الفيديو معقّد حتى بأقل جودة. والصوت ${voice.audioMessage.seconds} ثانية.`);
       } else if (sticker.idx >= 3) {
