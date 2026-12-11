@@ -159,12 +159,40 @@ function bareJid(jid) {
 
 function numOf(jid) { return bareJid(jid).split('@')[0]; }
 
-/* بيقبل نص أو أوبجكت ({id, jid, phoneNumber, lid}) لأن بعض نسخ بيلز بتبعت أوبجكت */
+/* بيقبل نص، أو أوبجكت {id, jid, phoneNumber, lid}، أو نص JSON زي {"id":"..."} */
+function jidFromText(s) {
+  const m = String(s || '').match(/(\d{6,})@(s\.whatsapp\.net|c\.us|g\.us)/);
+  return m ? `${m[1]}@${m[2]}` : '';
+}
+
 function jidOf(x) {
   if (!x) return '';
-  if (typeof x === 'string') return bareJid(x);
-  const cand = x.id || x.jid || x.phoneNumber || x.lid || x.user || '';
-  return cand ? bareJid(String(cand)) : '';
+  let out = '';
+
+  if (typeof x === 'string') {
+    const s = x.trim();
+    if (s.startsWith('{') || s.startsWith('[')) {
+      try { out = jidOf(JSON.parse(s)); } catch (e) { out = ''; }
+      return out || jidFromText(s);
+    }
+    return jidFromText(s) || bareJid(s);
+  }
+
+  if (typeof x === 'object') {
+    const cand = x.id || x.jid || x.phoneNumber || x.lid || x.user || x.participant || '';
+    out = cand ? jidOf(cand) : '';
+    if (!out) {
+      try { out = jidFromText(JSON.stringify(x)); } catch (e) { out = ''; }
+    }
+    return out;
+  }
+
+  return '';
+}
+
+// لو الشكل غريب، بنطبع شكل المشارك في اللوج عشان نعرف سببه
+function logShape(raw) {
+  try { console.log('[ترحيب] شكل مشارك غير مفهوم:', JSON.stringify(raw).slice(0, 160)); } catch (e) {}
 }
 
 function isSelf(sock, jid) {
@@ -183,6 +211,7 @@ function norm(text) {
     .trim();
 }
 
+const TEST_WORDS = new Set(['اختبار', 'تجربه', 'تجربة', 'test']);
 const OFF_WORDS = new Set(['تعطيل', 'قفل', 'ايقاف', 'اغلاق', 'اطفي', 'اقفل', 'off', 'close']);
 const ON_WORDS = new Set(['تفعيل', 'تشغيل', 'فتح', 'on', 'open']);
 
@@ -294,6 +323,7 @@ function quickReply(display, id) {
 }
 
 const offButton = () => quickReply('🚫 ترحيب تعطيل', `${P()}ترحيب تعطيل`.trim());
+const testButton = () => quickReply('🧪 ترحيب تجريبي', `${P()}ترحيب اختبار`.trim());
 
 async function sendInteractive(sock, jid, text, buttons, mentions) {
   if (!baileys || !baileys.proto || typeof baileys.generateWAMessageFromContent !== 'function') return false;
@@ -522,7 +552,7 @@ async function handleStub(sock, ev) {
       const targets = [];
       for (const raw of params) {
         const participant = jidOf(raw);
-        if (!participant || !participant.includes('@')) continue;
+        if (!participant || !participant.includes('@')) { logShape(raw); continue; }
         if (isSelf(sock, participant)) continue;
         if (alreadySent(`${action}|${jid}|${participant}`)) continue;
         targets.push(participant);
@@ -546,7 +576,8 @@ async function handleUpdate(sock, update) {
     if (action !== 'add' && action !== 'remove') return;
 
     const groupId = update.id;
-    console.log('[ترحيب] حدث عضوية:', action, groupId, '| مفعّل؟', loadActive().includes(groupId));
+    console.log('[ترحيب] حدث عضوية:', action, groupId, '| مفعّل؟', loadActive().includes(groupId),
+      '| شكل المشاركين:', (() => { try { return JSON.stringify(update.participants).slice(0, 200); } catch (e) { return '?'; } })());
     if (!loadActive().includes(groupId)) return;
 
     const list = Array.isArray(update.participants)
@@ -562,7 +593,7 @@ async function handleUpdate(sock, update) {
     const targets = [];
     for (const raw of list) {
       const participant = jidOf(raw);
-      if (!participant || !participant.includes('@')) continue;
+      if (!participant || !participant.includes('@')) { logShape(raw); continue; }
       if (isSelf(sock, participant)) continue;
       if (alreadySent(`${action}|${groupId}|${participant}`)) continue;
       targets.push(participant);
@@ -668,7 +699,7 @@ module.exports = {
   command: 'ترحيب',
   category: 'group',
   description: 'تشغيل الترحيب في المجموعة بزرار تعطيل',
-  usage: '.ترحيب',
+  usage: '.ترحيب | .ترحيب تعطيل | .ترحيب اختبار',
   bindWelcome,
 
   async execute(sock, msg) {
@@ -692,6 +723,17 @@ module.exports = {
 
     let active = loadActive();
     const isOn = active.includes(groupJid);
+
+    /* ---------- اختبار فوري ---------- */
+    if (TEST_WORDS.has(arg)) {
+      const num = senderNumber(msg, groupJid);
+      const info = await groupInfo(sock, groupJid);
+      if (num) {
+        await sendWelcome(sock, groupJid, `${num}@s.whatsapp.net`, info, { textOnly: false });
+        return say(sock, groupJid, `${frame('🧪')}\n⚔️ *${BRAND}* ⚔️\n\n*ترحيب تجريبي اتبعت ليك فوق.*\n\nلو الصورة أو المنشن مش مظبوطين، السبب هيبان في اللوج.\n\n${FOOTER}`, [testButton(), offButton()], null, msg);
+      }
+      return say(sock, groupJid, `${frame('⚠️')}\n⚔️ *${BRAND}* ⚔️\n\n*مش عارف رقمك، جرب من حسابك جوه الجروب.*\n\n${FOOTER}`, null, null, msg);
+    }
 
     /* ---------- تعطيل ---------- */
     if (OFF_WORDS.has(arg)) {
@@ -747,11 +789,11 @@ module.exports = {
       '',
       isOn ? '*الترحيب كان شغّال أصلاً في الجروب ده.*' : '*الترحيب بقى شغّال دلوقتي.*',
       '',
-      'عايز تقفله؟ اضغط الزرار اللي تحت.',
+      '*جرّب شكله الأول، أو اقفله لو مش عايزه:*',
       '',
       FOOTER
     ].join('\n');
 
-    return say(sock, groupJid, body, [offButton()], null, msg);
+    return say(sock, groupJid, body, [testButton(), offButton()], null, msg);
   }
 };
