@@ -143,6 +143,7 @@ function alreadySent(key) {
   pruneRecent(now, false);
   const last = recent.get(key);
   if (last && now - last < DEDUPE_MS) return true;
+  recent.delete(key);      // بنشيلها الأول عشان الترتيب يفضل زمني
   recent.set(key, now);
   if (recent.size > DEDUPE_MAX) pruneRecent(now, true);
   return false;
@@ -157,6 +158,14 @@ function bareJid(jid) {
 }
 
 function numOf(jid) { return bareJid(jid).split('@')[0]; }
+
+/* بيقبل نص أو أوبجكت ({id, jid, phoneNumber, lid}) لأن بعض نسخ بيلز بتبعت أوبجكت */
+function jidOf(x) {
+  if (!x) return '';
+  if (typeof x === 'string') return bareJid(x);
+  const cand = x.id || x.jid || x.phoneNumber || x.lid || x.user || '';
+  return cand ? bareJid(String(cand)) : '';
+}
 
 function isSelf(sock, jid) {
   const me = sock && sock.user && sock.user.id;
@@ -207,55 +216,74 @@ function frame(top) {
   return `*❛ ━━━━━━･❪ ${top} ❫ ･━━━━━━ ❜*`;
 }
 
-function buildWelcome({ participant, groupName, memberCount }) {
+const LINE = '━━━━━━━━━━━━━━━━';
+
+function royalTop() {
+  return [
+    `⚔️ *${BRAND}* ⚔️`,
+    LINE,
+    '*🌙 نَجْمٌ جَدِيدٌ أَشْرَقَ فِي سَمَانَا*',
+    LINE
+  ].join('\n');
+}
+
+function buildWelcome({ participant, groupName, memberCount, memberName }) {
   const tag = `@${numOf(participant)}`;
   const place = groupName || 'هذا المكان';
   const count = memberCount ? String(memberCount) : '—';
   const poem = POEM.map(l => `❝ ${l} ❞`).join('\n');
 
+  const info = [`*┊˹👤˼┊* ${tag}`];
+  if (memberName) info.push(`*┊˹🏷˼┊* ${memberName}`);
+  info.push(`*┊˹🏛˼┊* ${place}`);
+  info.push(`*┊˹🔢˼┊* الْعُضْوُ رَقْمَ ${count}`);
+  info.push(`*┊˹📅˼┊* ${todayText()}`);
+
   return [
-    frame('👑'),
-    `⚔️ *${BRAND}* ⚔️`,
-    frame('👑'),
+    royalTop(),
     '',
-    '*╭┈⊰* 🌙 نَجْمٌ جَدِيدٌ أَشْرَقَ فِي سَمَانَا 🌙 *⊰┈ ✦*',
-    `*┊˹🔥˼┊ أَهْلًا بِكَ يَا* ${tag}`,
-    `*┊˹🏛˼┊ فِي مَمْلَكَةِ* ${place}`,
-    `*┊˹🔢˼┊ أَنْتَ الْعُضْوُ رَقْمَ* ${count}`,
-    `*┊˹📅˼┊ الْيَوْمَ* ${todayText()}`,
+    '*👑 أَهْلًا بِكَ فِي دِيوَانِ الْمَمْلَكَة 👑*',
     '',
-    frame('❁'),
-    '*╭┈⊰* 📜 مِنْ دِيوَانِ الْمَكَان 📜 *⊰┈ ✦*',
+    info.join('\n'),
     '',
+    '*✦ ━━━━ ❖ ━━━━ ✦*',
+    '',
+    '*📜 مِنْ دِيوَانِ الْمَكَان*',
     poem,
     '',
-    frame('❁'),
-    '*╭┈⊰* 🗡 عَهْدُ الْمَكَان 🗡 *⊰┈ ✦*',
+    '*🗡 عَهْدُ الْمَكَان*',
     '❝ خُذْ رَاحَتَكَ فَالدَّارُ صَارَتْ دَارَكَ ❞',
     '❝ وَمَنْ دَخَلَ الدَّارَ صَارَ مِنْ أَهْلِهَا ❞',
     '',
-    frame('❁'),
-    `> ⚔️ *${BRAND}* — الْبَابُ مَفْتُوح`
+    '*✦ ━━━━ ❖ ━━━━ ✦*',
+    '',
+    `> ⚔️ *${BRAND}* — نُوِّجْتَ فِي دِيوَانِ الْمَمْلَكَة`
   ].join('\n');
 }
 
-function buildGoodbye({ participant, groupName }) {
+function buildGoodbye({ participant, groupName, memberName }) {
   const tag = `@${numOf(participant)}`;
   const place = groupName || 'هذا المكان';
   const poem = POEM_OUT.map(l => `❝ ${l} ❞`).join('\n');
 
+  const info = [`*┊˹👤˼┊* ${tag}`];
+  if (memberName) info.push(`*┊˹🏷˼┊* ${memberName}`);
+  info.push(`*┊˹🏛˼┊* ${place}`);
+
   return [
-    frame('🕯'),
     `⚔️ *${BRAND}* ⚔️`,
-    frame('🕯'),
+    LINE,
+    '*🕯 غَادَرَ الْمَكَان*',
+    LINE,
     '',
-    '*╭┈⊰* 🚪 غَادَرَ الْمَكَان 🚪 *⊰┈ ✦*',
-    `*┊˹👤˼┊* ${tag}`,
-    `*┊˹🏛˼┊ مِنْ* ${place}`,
+    info.join('\n'),
+    '',
+    '*✦ ━━━━ ❖ ━━━━ ✦*',
     '',
     poem,
     '',
-    frame('❁'),
+    '*✦ ━━━━ ❖ ━━━━ ✦*',
+    '',
     `> ⚔️ *${BRAND}* — الْبَابُ مَفْتُوحٌ.. وَالْعَوْدَةُ أَحْمَد`
   ].join('\n');
 }
@@ -346,9 +374,17 @@ async function say(sock, jid, text, buttons, mentions, quoted) {
   await sock.sendMessage(jid, payload, quoted ? { quoted } : undefined);
 }
 
+function withTimeout(promise, ms) {
+  return Promise.race([
+    Promise.resolve(promise).catch(() => null),
+    new Promise(resolve => setTimeout(() => resolve(null), ms))
+  ]);
+}
+
+// مهلة 3.5 ثانية: لو السيرفر اتأخر، منستناش — نكمل على طول
 async function safePP(sock, jid) {
   try {
-    const url = await sock.profilePictureUrl(jid, 'image');
+    const url = await withTimeout(sock.profilePictureUrl(jid, 'image'), 3500);
     return (typeof url === 'string' && url) ? url : null;
   } catch (e) {
     return null;
@@ -367,33 +403,140 @@ async function sendPicture(sock, jid, url, caption, mentions) {
 
 /* ================= معالجة الأعضاء ================= */
 async function groupInfo(sock, groupId) {
-  const info = { name: '', count: 0 };
+  const info = { name: '', count: 0, names: {} };
   try {
     const meta = await sock.groupMetadata(groupId);
     if (meta) {
       info.name = String(meta.subject || '').trim();
-      info.count = Array.isArray(meta.participants) ? meta.participants.length : 0;
+      const parts = Array.isArray(meta.participants) ? meta.participants : [];
+      info.count = parts.length;
+      for (const p of parts) {
+        const j = jidOf(p);
+        const n = (p && (p.notify || p.name || p.verifiedName)) || '';
+        if (j && n) info.names[j] = String(n).trim();
+      }
     }
   } catch (e) {}
   return info;
 }
 
-async function sendWelcome(sock, groupId, participant, info) {
+async function sendWelcome(sock, groupId, participant, info, opts) {
+  const textOnly = !!(opts && opts.textOnly);
   const caption = buildWelcome({
     participant,
     groupName: info.name,
-    memberCount: info.count
+    memberCount: info.count,
+    memberName: (info.names && info.names[participant]) || ''
   });
 
-  const pp = (await safePP(sock, participant)) || (await safePP(sock, groupId));
-  if (pp && await sendPicture(sock, groupId, pp, caption, [participant])) return;
+  // في الدخول الجماعي بنبعت نص بس: أسرع وأأمن من ناحية الحظر
+  let pp = null;
+  if (!textOnly) {
+    const [ppMember, ppGroup] = await Promise.all([
+      safePP(sock, participant),
+      safePP(sock, groupId)
+    ]);
+    pp = ppMember || ppGroup;
+  }
+  if (pp && await sendPicture(sock, groupId, pp, caption, [participant])) {
+    console.log('[ترحيب] ترحيب اتبعت بالصورة →', numOf(participant));
+    return;
+  }
 
   await sock.sendMessage(groupId, { text: caption, mentions: [participant] });
+  console.log('[ترحيب] ترحيب اتبعت نص →', numOf(participant));
 }
 
 async function sendGoodbye(sock, groupId, participant, info) {
-  const caption = buildGoodbye({ participant, groupName: info.name });
+  const caption = buildGoodbye({
+    participant,
+    groupName: info.name,
+    memberName: (info.names && info.names[participant]) || ''
+  });
   await sock.sendMessage(groupId, { text: caption, mentions: [participant] });
+  console.log('[ترحيب] وداع اتبعت →', numOf(participant));
+}
+
+/* ================= توزيع الحمل (دخول جماعي) ================= */
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+// بنشتغل على 3 في نفس الوقت بدل ما نستنى كل عضو لوحده
+async function runPool(items, limit, fn) {
+  const queue = items.slice();
+  const size = Math.max(1, Math.min(limit, queue.length));
+  const workers = [];
+  for (let i = 0; i < size; i++) {
+    workers.push((async () => {
+      while (queue.length) {
+        const item = queue.shift();
+        try { await fn(item); }
+        catch (e) { console.error('[ترحيب] فشل عضو:', e && e.message); }
+      }
+    })());
+  }
+  await Promise.all(workers);
+}
+
+/* ================= احتياطي: رسائل النظام (حد دخل/خرج) ================= */
+const STUB = (baileys && baileys.proto && baileys.proto.WebMessageInfo && baileys.proto.WebMessageInfo.StubType) || {};
+
+function stubSet(names) {
+  const out = new Set();
+  for (const n of names) {
+    const v = STUB[n];
+    if (typeof v === 'number') out.add(v);
+  }
+  return out;
+}
+
+// بنجيب الأرقام بالاسم من مكتبتك نفسها، مش أرقام ثابتة
+const STUB_ADD = stubSet(['GROUP_PARTICIPANT_ADD', 'GROUP_PARTICIPANT_JOIN']);
+const STUB_REMOVE = stubSet(['GROUP_PARTICIPANT_REMOVE', 'GROUP_PARTICIPANT_LEAVE']);
+if (!STUB_ADD.size) { STUB_ADD.add(27); STUB_ADD.add(10); }
+if (!STUB_REMOVE.size) { STUB_REMOVE.add(28); STUB_REMOVE.add(11); STUB_REMOVE.add(15); }
+
+async function handleStub(sock, ev) {
+  try {
+    const list = (ev && Array.isArray(ev.messages)) ? ev.messages : [];
+    for (const m of list) {
+      const jid = m && m.key && m.key.remoteJid;
+      if (!jid || !String(jid).endsWith('@g.us')) continue;
+
+      const st = m.messageStubType;
+      if (typeof st !== 'number') continue;
+
+      const isAdd = STUB_ADD.has(st);
+      const isRem = STUB_REMOVE.has(st);
+      if (!isAdd && !isRem) continue;
+
+      if (!loadActive().includes(jid)) continue;
+
+      const params = Array.isArray(m.messageStubParameters) ? m.messageStubParameters : [];
+      if (!params.length) continue;
+
+      const info = await groupInfo(sock, jid);
+
+      const bulk = params.length > 2;
+      const action = isAdd ? 'add' : 'remove';
+
+      const targets = [];
+      for (const raw of params) {
+        const participant = jidOf(raw);
+        if (!participant || !participant.includes('@')) continue;
+        if (isSelf(sock, participant)) continue;
+        if (alreadySent(`${action}|${jid}|${participant}`)) continue;
+        targets.push(participant);
+      }
+
+      await runPool(targets, bulk ? 3 : 1, async participant => {
+        if (isAdd) await sendWelcome(sock, jid, participant, info, { textOnly: bulk });
+        else await sendGoodbye(sock, jid, participant, info);
+        if (bulk) await sleep(250);
+      });
+    }
+  } catch (e) {
+    console.error('[ترحيب] خطأ في رسائل النظام:', e && e.message);
+  }
 }
 
 async function handleUpdate(sock, update) {
@@ -403,25 +546,33 @@ async function handleUpdate(sock, update) {
     if (action !== 'add' && action !== 'remove') return;
 
     const groupId = update.id;
+    console.log('[ترحيب] حدث عضوية:', action, groupId, '| مفعّل؟', loadActive().includes(groupId));
     if (!loadActive().includes(groupId)) return;
 
-    const list = Array.isArray(update.participants) ? update.participants : [];
+    const list = Array.isArray(update.participants)
+      ? update.participants
+      : (update.participants ? [update.participants] : []);
     if (!list.length) return;
 
     const info = await groupInfo(sock, groupId);
 
+    const bulk = list.length > 2;   // دخول جماعي: نص بس + توزيع
+    if (bulk) console.log('[ترحيب] دخول جماعي:', list.length, 'عضو في', groupId);
+
+    const targets = [];
     for (const raw of list) {
-      const participant = bareJid(raw);
-      if (!participant) continue;
+      const participant = jidOf(raw);
+      if (!participant || !participant.includes('@')) continue;
       if (isSelf(sock, participant)) continue;
       if (alreadySent(`${action}|${groupId}|${participant}`)) continue;
-
-      if (action === 'add') {
-        await sendWelcome(sock, groupId, participant, info);
-      } else {
-        await sendGoodbye(sock, groupId, participant, info);
-      }
+      targets.push(participant);
     }
+
+    await runPool(targets, bulk ? 3 : 1, async participant => {
+      if (action === 'add') await sendWelcome(sock, groupId, participant, info, { textOnly: bulk });
+      else await sendGoodbye(sock, groupId, participant, info);
+      if (bulk) await sleep(250);   // فاصل صغير يمنع الزحمة والحظر
+    });
   } catch (e) {
     console.error('[ترحيب] خطأ في متابعة الأعضاء:', e && e.message);
   }
@@ -437,6 +588,12 @@ function bindWelcome(sock) {
   sock.ev.on('group-participants.update', update =>
     handleUpdate(sock, update).catch(e => console.error('[ترحيب]', e && e.message))
   );
+
+  // احتياطي: بعض النسخ مش بتبعت الحدث، فبنقرأ رسائل النظام
+  sock.ev.on('messages.upsert', ev =>
+    handleStub(sock, ev).catch(e => console.error('[ترحيب]', e && e.message))
+  );
+
   return true;
 }
 
@@ -444,25 +601,58 @@ function autoBind() {
   const candidates = [
     global.sock, global.conn, global.client, global.connSock, global.SOCK
   ];
+  let bound = false;
   for (const c of candidates) {
-    if (bindWelcome(c)) return true;
+    if (c && c.ev && typeof c.ev.on === 'function' && bindWelcome(c)) bound = true;
   }
-  return false;
+  return bound;
 }
 
 // بنحاول نمسك الاتصال من أول ما الملف يتحمّل، مش أول ما حد يكتب الأمر
 autoBind();
 
+// بعد أي انقطاع، بيلز بيعمل سوكيت جديد — بنمسكه لوحده كل دقيقة
+const rebindTimer = setInterval(() => { try { autoBind(); } catch (e) {} }, 60 * 1000);
+if (rebindTimer && typeof rebindTimer.unref === 'function') rebindTimer.unref();
+
 /* ================= الأمر ================= */
 function getText(msg) {
   const m = (msg && msg.message) || {};
-  return String(
+
+  let t = String(
     m.conversation ||
     (m.extendedTextMessage && m.extendedTextMessage.text) ||
     (m.imageMessage && m.imageMessage.caption) ||
     (m.videoMessage && m.videoMessage.caption) ||
     ''
-  ).trim();
+  );
+
+  /* ---------- ردود الأزرار والقوائم ---------- */
+  if (!t && m.buttonsResponseMessage) t = String(m.buttonsResponseMessage.selectedButtonId || '');
+  if (!t && m.templateButtonReplyMessage) t = String(m.templateButtonReplyMessage.selectedId || '');
+  if (!t && m.listResponseMessage && m.listResponseMessage.singleSelectReply) {
+    t = String(m.listResponseMessage.singleSelectReply.selectedRowId || '');
+  }
+  if (!t && m.interactiveResponseMessage && m.interactiveResponseMessage.nativeFlowResponseMessage) {
+    try {
+      const raw = m.interactiveResponseMessage.nativeFlowResponseMessage.paramsJson || '{}';
+      const parsed = JSON.parse(raw);
+      t = String(parsed.id || parsed.selectedId || parsed.buttonId || '');
+    } catch (e) { t = ''; }
+  }
+
+  /* ---------- رسائل ملفوفة ---------- */
+  if (!t) {
+    const inner =
+      (m.viewOnceMessage && m.viewOnceMessage.message) ||
+      (m.viewOnceMessageV2 && m.viewOnceMessageV2.message) ||
+      (m.viewOnceMessageV2Extension && m.viewOnceMessageV2Extension.message) ||
+      (m.ephemeralMessage && m.ephemeralMessage.message) ||
+      null;
+    if (inner) return getText({ message: inner });
+  }
+
+  return String(t).trim();
 }
 
 function getArg(text) {
