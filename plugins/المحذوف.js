@@ -11,12 +11,33 @@ const deletedFile = path.join(dataDir, 'deletedMessages.json');
 const liveCacheFile = path.join(dataDir, 'liveCache.json');
 const revokedFile = path.join(dataDir, 'revokedIds.json');
 
+/* ================= الإعدادات ================= */
 const WRAPPERS = ['ephemeralMessage', 'viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension', 'documentWithCaptionMessage'];
 const MAX_MEDIA_BYTES = 30 * 1024 * 1024;
 const MAX_LIVE = 1500;
 const MAX_REVOKED = 3000;
+const MAX_PER_USER = 300;      // أقصى عدد عناصر محفوظة لكل عضو
+const MAX_RESTORE = 25;        // أقصى عدد عناصر ترجع في أمر واحد
+const MAX_TEXT_LINES = 30;
+const SEND_DELAY = 700;
+
+const TYPES = {
+    text:            { icon: '💬', name: 'نصوص' },
+    imageMessage:    { icon: '🖼️', name: 'صور' },
+    videoMessage:    { icon: '🎥', name: 'فيديوهات' },
+    audioMessage:    { icon: '🎙️', name: 'صوتيات' },
+    stickerMessage:  { icon: '🎭', name: 'ستيكرات' },
+    documentMessage: { icon: '📎', name: 'ملفات' },
+    contactMessage:  { icon: '👤', name: 'جهات اتصال' },
+    locationMessage: { icon: '📍', name: 'مواقع' },
+    pollMessage:     { icon: '📊', name: 'استطلاعات' },
+    unsupported:     { icon: '🔇', name: 'رسائل غير مدعومة' }
+};
+const MEDIA_TYPES = new Set(['imageMessage', 'videoMessage', 'audioMessage', 'stickerMessage', 'documentMessage']);
 
 try { fs.mkdirSync(mediaCacheDir, { recursive: true }); } catch (e) {}
+
+const norm = s => String(s || '').toLowerCase().replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي').trim();
 
 /* ---------- ملفات JSON ---------- */
 function readJson(filePath, fallback = {}) {
@@ -91,12 +112,65 @@ function unwrap(message) {
     return inner || {};
 }
 
+function isViewOnce(message) {
+    let inner = message;
+    for (let i = 0; i < 5 && inner; i++) {
+        if (inner.viewOnceMessage || inner.viewOnceMessageV2 || inner.viewOnceMessageV2Extension) return true;
+        const w = WRAPPERS.find(x => inner[x]?.message);
+        if (!w) break;
+        inner = inner[w].message;
+    }
+    return false;
+}
+
 function getMedia(c) {
     if (c.imageMessage)    return { type: 'imageMessage',    kind: 'image',    obj: c.imageMessage };
     if (c.stickerMessage)  return { type: 'stickerMessage',  kind: 'sticker',  obj: c.stickerMessage };
     if (c.videoMessage)    return { type: 'videoMessage',    kind: 'video',    obj: c.videoMessage };
+    if (c.ptvMessage)      return { type: 'videoMessage',    kind: 'video',    obj: c.ptvMessage, ptv: true };
     if (c.audioMessage)    return { type: 'audioMessage',    kind: 'audio',    obj: c.audioMessage };
     if (c.documentMessage) return { type: 'documentMessage', kind: 'document', obj: c.documentMessage };
+    return null;
+}
+
+// أنواع من غير ملف ميديا: جهات اتصال، مواقع، استطلاعات
+function getExtra(c) {
+    if (c.contactMessage) {
+        const x = c.contactMessage;
+        return {
+            type: 'contactMessage',
+            content: `👤 جهة اتصال: ${x.displayName || ''}`.trim(),
+            payload: { displayName: x.displayName || '', contacts: [{ displayName: x.displayName || '', vcard: x.vcard || '' }] }
+        };
+    }
+    if (c.contactsArrayMessage) {
+        const arr = c.contactsArrayMessage.contacts || [];
+        return {
+            type: 'contactMessage',
+            content: `👤 ${arr.length} جهات اتصال`,
+            payload: {
+                displayName: c.contactsArrayMessage.displayName || '',
+                contacts: arr.map(x => ({ displayName: x.displayName || '', vcard: x.vcard || '' }))
+            }
+        };
+    }
+    const loc = c.locationMessage || c.liveLocationMessage;
+    if (loc) {
+        return {
+            type: 'locationMessage',
+            content: `📍 موقع: ${loc.name || loc.address || ''}`.trim(),
+            payload: { lat: Number(loc.degreesLatitude), lng: Number(loc.degreesLongitude), name: loc.name || '', address: loc.address || '' }
+        };
+    }
+    const poll = c.pollCreationMessage || c.pollCreationMessageV2 || c.pollCreationMessageV3;
+    if (poll) {
+        const opts = (poll.options || []).map(o => o.optionName).filter(Boolean);
+        return {
+            type: 'pollMessage',
+            content: `📊 استطلاع: ${poll.name || ''}\n${opts.map(o => '▫️ ' + o).join('\n')}`,
+            payload: { name: poll.name || '', options: opts }
+        };
+    }
     return null;
 }
 
@@ -123,27 +197,18 @@ async function saveDeleted(msgId) {
     delete liveCache[msgId];
     scheduleLiveSave();
 
+    const { chatId, storageKey, ...rest } = cached;
     const deletedData = readJson(deletedFile);
-    if (!deletedData[cached.chatId]) deletedData[cached.chatId] = {};
-    if (!deletedData[cached.chatId][cached.storageKey]) deletedData[cached.chatId][cached.storageKey] = [];
+    if (!deletedData[chatId]) deletedData[chatId] = {};
+    if (!deletedData[chatId][storageKey]) deletedData[chatId][storageKey] = [];
 
-    let list = deletedData[cached.chatId][cached.storageKey];
-    list.push({
-        id: msgId,
-        type: cached.type,
-        content: cached.content,
-        mediaFileName: cached.mediaFileName,
-        mimetype: cached.mimetype,
-        ptt: cached.ptt,
-        fileName: cached.fileName,
-        jid: cached.jid,
-        time: cached.time
-    });
-    if (list.length > 150) list = list.slice(-150);
-    deletedData[cached.chatId][cached.storageKey] = list;
+    let list = deletedData[chatId][storageKey];
+    list.push({ id: msgId, ...rest });
+    if (list.length > MAX_PER_USER) list = list.slice(-MAX_PER_USER);
+    deletedData[chatId][storageKey] = list;
 
     writeJson(deletedFile, deletedData);
-    console.log(`[رادار] تم تسجيل رسالة محذوفة من ${cached.storageKey}${cached.mediaFileName ? ' (مع ميديا)' : ''}`);
+    console.log(`[رادار] تم تسجيل محذوف (${rest.type}) من ${storageKey}${rest.mediaFileName ? ' (مع ملف)' : ''}`);
 }
 
 async function handleIncoming(m, type) {
@@ -169,30 +234,42 @@ async function handleIncoming(m, type) {
 
     const c = unwrap(m.message);
     const media = getMedia(c);
-    const content = c.conversation ||
-                    c.extendedTextMessage?.text ||
-                    c.imageMessage?.caption ||
-                    c.videoMessage?.caption ||
-                    c.documentMessage?.caption || '';
+    const extra = media ? null : getExtra(c);
+    const text = c.conversation || c.extendedTextMessage?.text || '';
+    const caption = c.imageMessage?.caption || c.videoMessage?.caption || c.documentMessage?.caption || c.ptvMessage?.caption || '';
+    const content = text || caption || (extra ? extra.content : '');
 
     if (process.env.RADAR_DEBUG === '1' && !content) {
         let raw = '';
         try { raw = JSON.stringify(m.message, (k, v) => (v && v.type === 'Buffer') ? '[buf]' : v).slice(0, 1500); } catch (e) {}
         console.log('[رادار-تشخيص] خارجي:', Object.keys(m.message || {}).join(','), '| خام:', raw);
     }
-    if (!media && !content) return;
+
+    let kind = media ? media.type : (extra ? extra.type : (content ? 'text' : null));
+    if (!kind) {
+        // رسالة وصلت من غير أي محتوى مقروء (غالباً ستيكر بصوت): نسجّلها كـ "غير مدعومة" عشان نعرف إنها اتحذفت
+        const keys = Object.keys(c).filter(k => k !== 'senderKeyDistributionMessage');
+        if (keys.length === 1 && keys[0] === 'messageContextInfo') kind = 'unsupported';
+    }
+    if (!kind) return;
 
     const entry = {
         chatId,
         storageKey,
         jid: mentionJid,
-        type: media ? media.type : 'text',
+        type: kind,
         content,
         mediaFileName: null,
         mimetype: media?.obj?.mimetype || null,
         ptt: media?.obj?.ptt ?? null,
         fileName: media?.obj?.fileName || null,
-        time: new Date().toLocaleString('ar-EG', { timeZone: 'Africa/Cairo' })
+        isAnimated: !!media?.obj?.isAnimated,
+        viewOnce: isViewOnce(m.message) || !!media?.obj?.viewOnce,
+        ptv: !!media?.ptv,
+        payload: extra ? extra.payload : null,
+        lost: false,
+        time: new Date().toLocaleString('ar-EG', { timeZone: 'Africa/Cairo' }),
+        ts: Date.now()
     };
 
     liveCache[id] = entry;
@@ -211,15 +288,21 @@ async function handleIncoming(m, type) {
                         const fileName = `elite_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.bin`;
                         fs.writeFileSync(path.join(mediaCacheDir, fileName), buffer);
                         entry.mediaFileName = fileName;
-                        scheduleLiveSave();
+                    } else {
+                        entry.lost = true;
                     }
                 } catch (e) {
+                    entry.lost = true;
                     console.error('[رادار] فشل تحميل الميديا:', media.type, e.message);
                 } finally {
+                    scheduleLiveSave();
                     pending.delete(id);
                 }
             })();
             pending.set(id, job);
+        } else {
+            entry.lost = true;
+            scheduleLiveSave();
         }
     }
 }
@@ -252,10 +335,83 @@ function startListener(sock) {
     console.log('[رادار] تم تشغيل مراقبة المحذوفات');
 }
 
+/* ---------- أدوات العرض والاسترجاع ---------- */
+const hasFile = (item) => !!(item.mediaFileName && fs.existsSync(path.join(mediaCacheDir, item.mediaFileName)));
+const readMedia = (item) => {
+    try {
+        if (!hasFile(item)) return null;
+        const buf = fs.readFileSync(path.join(mediaCacheDir, item.mediaFileName));
+        return buf.length ? buf : null;
+    } catch (e) { return null; }
+};
+
+function dedupe(list) {
+    const seen = new Set();
+    return list.filter(i => {
+        if (!i.id) return true;
+        if (seen.has(i.id)) return false;
+        seen.add(i.id);
+        return true;
+    });
+}
+
+function countsOf(list) {
+    const counts = {};
+    let lost = 0;
+    for (const i of list) {
+        const t = TYPES[i.type] ? i.type : 'text';
+        counts[t] = (counts[t] || 0) + 1;
+        if (MEDIA_TYPES.has(t) && !hasFile(i)) lost++;
+    }
+    const lines = Object.keys(TYPES).filter(t => counts[t]).map(t => `${TYPES[t].icon} ${TYPES[t].name}: ${counts[t]}`);
+    return { counts, lines, lost };
+}
+
+// بيرجّع العنصر للشات. بيرجّع true لو نجح
+async function resendItem(sock, jid, item) {
+    const cap = `🗑️ [${item.time}]${item.viewOnce ? ' 👁️ (كانت مشاهدة لمرة واحدة)' : ''}${item.content ? '\n' + item.content : ''}`;
+
+    if (item.type === 'contactMessage' && item.payload?.contacts?.length) {
+        const withCard = item.payload.contacts.filter(x => x.vcard).map(x => ({ vcard: x.vcard }));
+        if (withCard.length) {
+            await sock.sendMessage(jid, { contacts: { displayName: item.payload.displayName || item.payload.contacts[0].displayName || 'جهة اتصال', contacts: withCard } });
+            return true;
+        }
+        await sock.sendMessage(jid, { text: `🗑️ [${item.time}]\n${item.content}` });
+        return true;
+    }
+
+    if (item.type === 'locationMessage' && item.payload && Number.isFinite(item.payload.lat) && Number.isFinite(item.payload.lng)) {
+        await sock.sendMessage(jid, { location: { degreesLatitude: item.payload.lat, degreesLongitude: item.payload.lng, name: item.payload.name || undefined, address: item.payload.address || undefined } });
+        return true;
+    }
+
+    if (!MEDIA_TYPES.has(item.type)) return false;
+    const buf = readMedia(item);
+    if (!buf) return false;
+
+    switch (item.type) {
+        case 'imageMessage':
+            await sock.sendMessage(jid, { image: buf, caption: cap }); break;
+        case 'videoMessage':
+            await sock.sendMessage(jid, { video: buf, caption: cap }); break;
+        case 'audioMessage':
+            await sock.sendMessage(jid, { audio: buf, mimetype: item.mimetype || 'audio/ogg; codecs=opus', ptt: item.ptt ?? true }); break;
+        case 'stickerMessage':
+            await sock.sendMessage(jid, { sticker: buf, isAnimated: !!item.isAnimated }); break;
+        case 'documentMessage':
+            await sock.sendMessage(jid, { document: buf, mimetype: item.mimetype || 'application/octet-stream', fileName: item.fileName || 'file', caption: cap }); break;
+        default: return false;
+    }
+    return true;
+}
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
 /* ---------- الأمر ---------- */
 module.exports = {
     command: 'المحذوف',
-    description: 'استرجاع المحذوفات والميديا بواجهة احترافية',
+    description: 'استرجاع أي حاجة المحذوفة (نصوص وصور وستيكرات وفويس وملفات...)',
     category: 'tools',
     startListener,
     async execute(sock, msg, args) {
@@ -272,12 +428,23 @@ module.exports = {
                 return await sock.sendMessage(groupJid, { text: '⛔ *عذراً، هذا الأمر مخصص لطاقم المشرفين والنخبة فقط!*' }, { quoted: msg });
             }
 
+            // الكلمات اللي بعد الأمر (من الأرجومنتس أو من نص الرسالة)
             const fullText = msg.message?.conversation || msg.message?.extendedTextMessage?.text || '';
-            const cleanText = fullText.trim();
-            const argList = msg.args || args || [];
-            const isMediaRequest = cleanText.includes('ميديا') || argList.some(a => String(a).toLowerCase().includes('ميديا'));
-            const isDeleteAction = cleanText.includes('حذف') || argList.some(a => String(a).toLowerCase().includes('حذف'));
+            const argList = (msg.args || args || []).map(String);
+            const words = new Set([...argList.map(norm), ...fullText.split(/\s+/).map(norm)].filter(Boolean));
+            const has = (...ks) => ks.some(k => words.has(norm(k)));
 
+            let mode = 'default';
+            if (has('حذف')) mode = 'clear';
+            else if (has('كل', 'الكل', 'كله', 'كل حاجه')) mode = 'all';
+            else if (has('ستيكر', 'استيكر', 'ستيكرات', 'استيكرات', 'ملصق', 'ملصقات')) mode = 'stickerMessage';
+            else if (has('صور', 'صوره')) mode = 'imageMessage';
+            else if (has('فيديو', 'فيديوهات', 'ڤيديو')) mode = 'videoMessage';
+            else if (has('صوت', 'فويس', 'فويسات', 'صوتيات', 'ڤويس')) mode = 'audioMessage';
+            else if (has('ملف', 'ملفات')) mode = 'documentMessage';
+            else if (has('ميديا')) mode = 'media';
+
+            // العضو المستهدف
             let targetRaw = '';
             const context = msg.message?.extendedTextMessage?.contextInfo;
             if (context) {
@@ -285,7 +452,7 @@ module.exports = {
                 else if (context.mentionedJid?.length > 0) targetRaw = context.mentionedJid[0];
             }
             if (!targetRaw && argList.length > 0) {
-                const possibleNum = argList.find(a => String(a).match(/^\d+$/));
+                const possibleNum = argList.find(a => /^\d+$/.test(a));
                 if (possibleNum) targetRaw = possibleNum;
             }
 
@@ -293,10 +460,13 @@ module.exports = {
                 let helpText = `╔══════════════════════╗\n`;
                 helpText += `   🛡️ *نظام رادار المحذوفات* 🛡️\n`;
                 helpText += `╚══════════════════════╝\n\n`;
-                helpText += `🔹 \`.المحذوف\` ➔ كشف النصوص المحذوفة.\n`;
-                helpText += `🔹 \`.المحذوف ميديا\` ➔ استرجاع الصور والملفات.\n`;
-                helpText += `🔹 \`.المحذوف حذف\` ➔ تفريغ سجل العضو المحدد.\n\n`;
-                helpText += `💡 *ملاحظة: يجب عمل Reply أو Mention للعضو المراد فحصه أولاً.*`;
+                helpText += `🔹 \`.المحذوف\` ➔ ملخص + النصوص المحذوفة.\n`;
+                helpText += `🔹 \`.المحذوف كل\` ➔ استرجاع *كل* حاجة بالترتيب.\n`;
+                helpText += `🔹 \`.المحذوف ستيكر\` ➔ الستيكرات.\n`;
+                helpText += `🔹 \`.المحذوف صور\` / \`فيديو\` / \`صوت\` / \`ملفات\`\n`;
+                helpText += `🔹 \`.المحذوف ميديا\` ➔ كل الميديا.\n`;
+                helpText += `🔹 \`.المحذوف حذف\` ➔ تفريغ سجل العضو.\n\n`;
+                helpText += `💡 *لازم Reply على رسالة من العضو (أو Mention) الأول.*`;
                 return await sock.sendMessage(groupJid, { text: helpText }, { quoted: msg });
             }
 
@@ -314,11 +484,12 @@ module.exports = {
                 }
             }
 
-            const userMessages = exactMatchKey ? (deletedData[groupJid][exactMatchKey] || []) : [];
+            const rawList = exactMatchKey ? (deletedData[groupJid][exactMatchKey] || []) : [];
+            const userMessages = dedupe(rawList);
             const mentionJid = userMessages.find(i => i.jid)?.jid || (targetDigits + '@s.whatsapp.net');
 
             // تفريغ السجل
-            if (isDeleteAction) {
+            if (mode === 'clear') {
                 if (exactMatchKey) {
                     deletedData[groupJid][exactMatchKey] = [];
                     writeJson(deletedFile, deletedData);
@@ -331,104 +502,98 @@ module.exports = {
 
             if (userMessages.length === 0) {
                 return await sock.sendMessage(groupJid, {
-                    text: `⚠️ *لا توجد رسائل أو ميديا محذوفة مسجلة لهذا العضو حتى الآن!*`,
+                    text: `⚠️ *لا توجد رسائل أو ميديا محذوفة مسجلة لهذا العضو حتى الآن!*\n\n💡 الرادار بيسجّل من لحظة تشغيل البوت، وبيشوف "حذف للجميع" بس.`,
                     mentions: [mentionJid]
                 }, { quoted: msg });
             }
 
-            // استرجاع الميديا
-            if (isMediaRequest) {
-                const items = [];
-                const seen = new Set();
+            /* ---------- استرجاع (كل حاجة / نوع معيّن / ميديا) ---------- */
+            if (mode !== 'default') {
+                let selected;
+                if (mode === 'all') selected = userMessages;
+                else if (mode === 'media') selected = userMessages.filter(i => MEDIA_TYPES.has(i.type));
+                else selected = userMessages.filter(i => i.type === mode);
 
-                for (const item of userMessages) {
-                    if (!item.mediaFileName) continue;
-                    try {
-                        const filePath = path.join(mediaCacheDir, item.mediaFileName);
-                        if (!fs.existsSync(filePath)) continue;
-                        const hash = crypto.createHash('md5').update(fs.readFileSync(filePath)).digest('hex');
-                        const key = `${hash}_${item.type}`;
-                        if (seen.has(key)) continue;
-                        seen.add(key);
-                        items.push(item);
-                    } catch (e) {}
-                }
-
-                if (items.length === 0) {
+                if (selected.length === 0) {
+                    const { lines } = countsOf(userMessages);
+                    const what = mode === 'all' ? 'حاجة' : mode === 'media' ? 'ميديا' : TYPES[mode].name;
                     return await sock.sendMessage(groupJid, {
-                        text: `📁 *عذراً، لا توجد أي ملفات ميديا محذوفة مسجلة لهذا العضو في الذاكرة!*`,
+                        text: `📭 *مفيش ${what} محذوفة مسجلة لهذا العضو.*\n\n📊 المسجّل عنده:\n${lines.join('\n')}`,
                         mentions: [mentionJid]
                     }, { quoted: msg });
                 }
 
+                const list = selected.slice(-MAX_RESTORE);
                 await sock.sendMessage(groupJid, {
-                    text: `🚀 *جاري سحب واسترجاع الميديا المحذوفة... يرجى الانتظار!*`,
+                    text: `🚀 *جاري استرجاع ${list.length} عنصر محذوف من* @${targetDigits}` +
+                          (selected.length > list.length ? `\n(عرضت آخر ${list.length} من ${selected.length})` : ''),
                     mentions: [mentionJid]
                 }, { quoted: msg });
 
-                for (const media of items) {
-                    try {
-                        const buffer = fs.readFileSync(path.join(mediaCacheDir, media.mediaFileName));
-                        if (!buffer || buffer.length === 0) continue;
+                let textBuf = [];
+                const flush = async () => {
+                    if (!textBuf.length) return;
+                    const out = textBuf.join('\n──────────────────\n');
+                    textBuf = [];
+                    await sock.sendMessage(groupJid, { text: out }).catch(() => {});
+                    await sleep(SEND_DELAY);
+                };
 
-                        if (media.type === 'imageMessage') {
-                            await sock.sendMessage(groupJid, { image: buffer, caption: media.content || '' });
-                        } else if (media.type === 'stickerMessage') {
-                            await sock.sendMessage(groupJid, { sticker: buffer });
-                        } else if (media.type === 'videoMessage') {
-                            await sock.sendMessage(groupJid, { video: buffer, caption: media.content || '' });
-                        } else if (media.type === 'audioMessage') {
-                            await sock.sendMessage(groupJid, {
-                                audio: buffer,
-                                mimetype: media.mimetype || 'audio/ogg; codecs=opus',
-                                ptt: media.ptt ?? true
-                            });
-                        } else if (media.type === 'documentMessage') {
-                            await sock.sendMessage(groupJid, {
-                                document: buffer,
-                                mimetype: media.mimetype || 'application/octet-stream',
-                                fileName: media.fileName || 'file',
-                                caption: media.content || ''
-                            });
+                for (const item of list) {
+                    const isRestorable = MEDIA_TYPES.has(item.type) || item.type === 'contactMessage' || item.type === 'locationMessage';
+
+                    if (!isRestorable) {
+                        if (item.type === 'unsupported') {
+                            textBuf.push(`⏱️ [${item.time}]\n🔇 رسالة غير مدعومة (غالباً ستيكر بصوت) — مقدرش أسترجعها.`);
+                        } else {
+                            textBuf.push(`⏱️ [${item.time}]\n${item.content || ''}`);
                         }
-                        await new Promise(r => setTimeout(r, 700));
-                    } catch (e) {
-                        console.error('[رادار] فشل إرسال ميديا:', e.message);
+                        continue;
+                    }
+
+                    await flush();
+                    let ok = false;
+                    try { ok = await resendItem(sock, groupJid, item); } catch (e) { console.error('[رادار] فشل إرسال:', item.type, e.message); }
+                    if (!ok) {
+                        const t = TYPES[item.type] || TYPES.text;
+                        textBuf.push(`⏱️ [${item.time}]\n${t.icon} ${t.name.replace(/ات$|ات$/, '')} محذوف — ما اتحفظش (كبير أو فشل التحميل أو اتمسح من الذاكرة).${item.content ? '\n' + item.content : ''}`);
+                    } else {
+                        await sleep(SEND_DELAY);
                     }
                 }
+                await flush();
                 return;
             }
 
-            // استرجاع النصوص (من غير تكرار، حتى لو السجل القديم فيه تكرار)
-            const seenText = new Set();
-            const textMessages = userMessages
-                .filter(i => i.content && !i.mediaFileName)
-                .filter(i => {
-                    const k = `${i.id || ''}|${i.content}|${i.time}`;
-                    if (seenText.has(k)) return false;
-                    seenText.add(k);
-                    return true;
-                })
-                .slice(-30);
+            /* ---------- الوضع العادي: ملخص + النصوص ---------- */
+            const { lines, lost } = countsOf(userMessages);
+            const prefixFor = (i) => (i.type === 'text' || MEDIA_TYPES.has(i.type)) ? `${(TYPES[i.type] || TYPES.text).icon} ` : '';
+            const textItems = userMessages
+                .filter(i => i.content && (!MEDIA_TYPES.has(i.type) || !hasFile(i)))
+                .slice(-MAX_TEXT_LINES);
+            const unsupported = userMessages.filter(i => i.type === 'unsupported').length;
 
             let summary = `╔══════════════════════╗\n`;
-            summary += `   🎯 *سجل الرسائل المحذوفة* 🎯\n`;
+            summary += `   🎯 *سجل المحذوفات* 🎯\n`;
             summary += `╚══════════════════════╝\n`;
-            summary += `👤 *العضو المستهدف:* @${targetDigits}\n`;
-            summary += `📊 *الرسائل النصية:* ${textMessages.length}\n`;
+            summary += `👤 *العضو:* @${targetDigits}\n`;
+            summary += `📊 *الإجمالي:* ${userMessages.length}\n${lines.join('\n')}\n`;
+            if (lost) summary += `⚠️ منهم ${lost} ملف ما اتحفظش (كبير أو فشل التحميل).\n`;
+            if (unsupported) summary += `🔇 ${unsupported} رسالة غير مدعومة (غالباً ستيكر بصوت، واتساب بيبعتها بصيغة البوت مش بيقراها).\n`;
             summary += `──────────────────────\n\n`;
 
-            if (textMessages.length === 0) {
-                summary += `⚠️ *لا توجد رسائل نصية محذوفة مسجلة لهذا العضو.*\n\n`;
-                summary += `💡 *لاسترجاع الصور والملفات، أرسل:* \`.المحذوف ميديا\``;
-            } else {
-                textMessages.forEach((item) => {
+            if (textItems.length) {
+                textItems.forEach((item) => {
                     summary += `⏱️ [${item.time}]\n`;
-                    summary += `💬 ${item.content}\n`;
+                    summary += `${prefixFor(item)}${item.content}\n`;
                     summary += `──────────────────────\n`;
                 });
-                summary += `\n💡 *لاسترجاع الصور والملفات، أرسل:* \`.المحذوف ميديا\``;
+            } else {
+                summary += `ℹ️ مفيش نصوص محذوفة مسجلة.\n`;
             }
+            summary += `\n💡 *الاسترجاع:*\n`;
+            summary += `▫️ \`.المحذوف كل\` ➔ كل حاجة بالترتيب\n`;
+            summary += `▫️ \`.المحذوف ستيكر\` / \`صور\` / \`فيديو\` / \`صوت\` / \`ملفات\` / \`ميديا\``;
 
             await sock.sendMessage(groupJid, { text: summary, mentions: [mentionJid] }).catch(() => {});
 
