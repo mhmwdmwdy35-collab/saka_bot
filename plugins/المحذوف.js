@@ -408,10 +408,67 @@ async function resendItem(sock, jid, item) {
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-/* ---------- الأمر ---------- */
+/* ================= الأزرار ================= */
+let baileys = null;
+try { baileys = require('@whiskeysockets/baileys'); } catch (e) { baileys = null; }
+
+let config = {};
+try { config = require('../config') || {}; } catch (e) { config = {}; }
+const P = () => (config.prefix || '.');
+
+const BRAND = '𝑺𝑨𝑲𝑨 𝑩𝑶𝑻';
+const FRAME_TOP = '*˼‏🛡️˹ رادار المحذوفات ↶*\n*‏⎔ ٠ ┈─ ━╼ • ◞🕊️◜ • ╾━ ─┈‏ ٠ ⎔*';
+const FRAME_BOT = '*‏⎔ ٠ ┈─ ━╼ • ◞🕊️◜ • ╾━ ─┈‏ ٠ ⎔*\n> *𝑆𝐴𝐾𝐴 𝐵𝑂𝑇*';
+const SEP = '*┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈*';
+
+async function sendInteractive(sock, jid, text, buttons, mentions) {
+    if (!baileys || !baileys.proto || typeof baileys.generateWAMessageFromContent !== 'function') return false;
+    const { proto, generateWAMessageFromContent } = baileys;
+
+    const flowButtons = buttons.map(b => ({
+        name: 'quick_reply',
+        buttonParamsJson: JSON.stringify({ display_text: b.display_text, id: b.id })
+    }));
+
+    const interactive = {
+        body: proto.Message.InteractiveMessage.Body.create({ text }),
+        footer: proto.Message.InteractiveMessage.Footer.create({ text: BRAND }),
+        nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({ buttons: flowButtons }),
+        contextInfo: {
+            mentionedJid: mentions || [],
+            stanzaId: `SAKA_${Date.now()}`,
+            participant: '0@s.whatsapp.net',
+            quotedMessage: { conversation: `⚔️ ${BRAND} ⚔️` }
+        }
+    };
+
+    const message = generateWAMessageFromContent(jid, {
+        viewOnceMessage: {
+            message: {
+                messageContextInfo: { deviceListMetadata: {}, deviceListMetadataVersion: 2 },
+                interactiveMessage: proto.Message.InteractiveMessage.create(interactive)
+            }
+        }
+    }, { userJid: sock.user && sock.user.id });
+
+    await sock.relayMessage(jid, message.message, {
+        messageId: message.key.id,
+        additionalNodes: [{
+            tag: 'biz',
+            attrs: {},
+            content: [{
+                tag: 'interactive',
+                attrs: { type: 'native_flow', v: '1' },
+                content: [{ tag: 'native_flow', attrs: { v: '9', name: 'mixed' } }]
+            }]
+        }]
+    });
+    return true;
+}
+
 module.exports = {
     command: 'المحذوف',
-    description: 'استرجاع أي حاجة المحذوفة (نصوص وصور وستيكرات وفويس وملفات...)',
+    description: 'استرجاع الرسايل المحذوفة (نصوص وميديا)',
     category: 'tools',
     startListener,
     async execute(sock, msg, args) {
@@ -428,7 +485,6 @@ module.exports = {
                 return await sock.sendMessage(groupJid, { text: '⛔ *عذراً، هذا الأمر مخصص لطاقم المشرفين والنخبة فقط!*' }, { quoted: msg });
             }
 
-            // الكلمات اللي بعد الأمر (من الأرجومنتس أو من نص الرسالة)
             const fullText = msg.message?.conversation || msg.message?.extendedTextMessage?.text || '';
             const argList = (msg.args || args || []).map(String);
             const words = new Set([...argList.map(norm), ...fullText.split(/\s+/).map(norm)].filter(Boolean));
@@ -444,7 +500,6 @@ module.exports = {
             else if (has('ملف', 'ملفات')) mode = 'documentMessage';
             else if (has('ميديا')) mode = 'media';
 
-            // العضو المستهدف
             let targetRaw = '';
             const context = msg.message?.extendedTextMessage?.contextInfo;
             if (context) {
@@ -456,17 +511,18 @@ module.exports = {
                 if (possibleNum) targetRaw = possibleNum;
             }
 
+            /* ---------- مفيش عضو محدد ---------- */
             if (!targetRaw) {
-                let helpText = `╔══════════════════════╗\n`;
-                helpText += `   🛡️ *نظام رادار المحذوفات* 🛡️\n`;
-                helpText += `╚══════════════════════╝\n\n`;
-                helpText += `🔹 \`.المحذوف\` ➔ ملخص + النصوص المحذوفة.\n`;
-                helpText += `🔹 \`.المحذوف كل\` ➔ استرجاع *كل* حاجة بالترتيب.\n`;
-                helpText += `🔹 \`.المحذوف ستيكر\` ➔ الستيكرات.\n`;
-                helpText += `🔹 \`.المحذوف صور\` / \`فيديو\` / \`صوت\` / \`ملفات\`\n`;
-                helpText += `🔹 \`.المحذوف ميديا\` ➔ كل الميديا.\n`;
-                helpText += `🔹 \`.المحذوف حذف\` ➔ تفريغ سجل العضو.\n\n`;
-                helpText += `💡 *لازم Reply على رسالة من العضو (أو Mention) الأول.*`;
+                let helpText = `${FRAME_TOP}\n\n`;
+                helpText += `*⌯ الطريقة:*\n`;
+                helpText += `اعمل *Reply* على رسالة من العضو، أو اعمله *Mention*، وبعدها اكتب الأمر.\n\n`;
+                helpText += `${SEP}\n\n`;
+                helpText += `*⌯ الأوامر:*\n`;
+                helpText += `*⌲* ${P()}المحذوف ➜ السجل + زرين للاسترجاع\n`;
+                helpText += `*⌲* ${P()}المحذوف كل ➜ استرجاع كل حاجة\n`;
+                helpText += `*⌲* ${P()}المحذوف ميديا ➜ كل الميديا\n`;
+                helpText += `*⌲* ${P()}المحذوف ستيكر / صور / فيديو / صوت / ملفات\n\n`;
+                helpText += FRAME_BOT;
                 return await sock.sendMessage(groupJid, { text: helpText }, { quoted: msg });
             }
 
@@ -488,26 +544,31 @@ module.exports = {
             const userMessages = dedupe(rawList);
             const mentionJid = userMessages.find(i => i.jid)?.jid || (targetDigits + '@s.whatsapp.net');
 
-            // تفريغ السجل
+            /* ---------- حذف السجل (مش ظاهر في الأزرار) ---------- */
             if (mode === 'clear') {
                 if (exactMatchKey) {
                     deletedData[groupJid][exactMatchKey] = [];
                     writeJson(deletedFile, deletedData);
                 }
-                return await sock.sendMessage(groupJid, {
-                    text: `🗑️ *تم تفريغ سجل المحذوفات بنجاح للعضو:* @${targetDigits}`,
-                    mentions: [mentionJid]
-                }, { quoted: msg });
+                let t = `${FRAME_TOP}\n\n`;
+                t += `*🗑️ تم تفريغ السجل*\n\n`;
+                t += `*⌯ العضو:* @${targetDigits}\n\n`;
+                t += FRAME_BOT;
+                return await sock.sendMessage(groupJid, { text: t, mentions: [mentionJid] }, { quoted: msg });
             }
 
+            /* ---------- مفيش محذوف ---------- */
             if (userMessages.length === 0) {
-                return await sock.sendMessage(groupJid, {
-                    text: `⚠️ *لا توجد رسائل أو ميديا محذوفة مسجلة لهذا العضو حتى الآن!*\n\n💡 الرادار بيسجّل من لحظة تشغيل البوت، وبيشوف "حذف للجميع" بس.`,
-                    mentions: [mentionJid]
-                }, { quoted: msg });
+                let t = `${FRAME_TOP}\n\n`;
+                t += `*📭 لا يوجد شيء مسجّل*\n\n`;
+                t += `*⌯ العضو:* @${targetDigits}\n\n`;
+                t += `${SEP}\n\n`;
+                t += `الرادار بيسجّل من لحظة تشغيل البوت، وبيمسك *حذف للجميع* بس.\n\n`;
+                t += FRAME_BOT;
+                return await sock.sendMessage(groupJid, { text: t, mentions: [mentionJid] }, { quoted: msg });
             }
 
-            /* ---------- استرجاع (كل حاجة / نوع معيّن / ميديا) ---------- */
+            /* ---------- استرجاع ---------- */
             if (mode !== 'default') {
                 let selected;
                 if (mode === 'all') selected = userMessages;
@@ -517,23 +578,27 @@ module.exports = {
                 if (selected.length === 0) {
                     const { lines } = countsOf(userMessages);
                     const what = mode === 'all' ? 'حاجة' : mode === 'media' ? 'ميديا' : TYPES[mode].name;
-                    return await sock.sendMessage(groupJid, {
-                        text: `📭 *مفيش ${what} محذوفة مسجلة لهذا العضو.*\n\n📊 المسجّل عنده:\n${lines.join('\n')}`,
-                        mentions: [mentionJid]
-                    }, { quoted: msg });
+                    let t = `${FRAME_TOP}\n\n`;
+                    t += `*📭 مفيش ${what} محذوفة للعضو* @${targetDigits}\n\n`;
+                    t += `${SEP}\n\n`;
+                    t += `*⌯ المسجّل عنده:*\n${lines.join('\n')}\n\n`;
+                    t += FRAME_BOT;
+                    return await sock.sendMessage(groupJid, { text: t, mentions: [mentionJid] }, { quoted: msg });
                 }
 
                 const list = selected.slice(-MAX_RESTORE);
-                await sock.sendMessage(groupJid, {
-                    text: `🚀 *جاري استرجاع ${list.length} عنصر محذوف من* @${targetDigits}` +
-                          (selected.length > list.length ? `\n(عرضت آخر ${list.length} من ${selected.length})` : ''),
-                    mentions: [mentionJid]
-                }, { quoted: msg });
+                let head = `${FRAME_TOP}\n\n`;
+                head += `*🚀 جاري الاسترجاع*\n\n`;
+                head += `*⌯ العضو:* @${targetDigits}\n`;
+                head += `*⌯ العدد:* ${list.length}`;
+                if (selected.length > list.length) head += ` من ${selected.length}`;
+                head += `\n\n${FRAME_BOT}`;
+                await sock.sendMessage(groupJid, { text: head, mentions: [mentionJid] }, { quoted: msg });
 
                 let textBuf = [];
                 const flush = async () => {
                     if (!textBuf.length) return;
-                    const out = textBuf.join('\n──────────────────\n');
+                    const out = textBuf.join('\n' + SEP + '\n');
                     textBuf = [];
                     await sock.sendMessage(groupJid, { text: out }).catch(() => {});
                     await sleep(SEND_DELAY);
@@ -544,9 +609,9 @@ module.exports = {
 
                     if (!isRestorable) {
                         if (item.type === 'unsupported') {
-                            textBuf.push(`⏱️ [${item.time}]\n🔇 رسالة غير مدعومة (غالباً ستيكر بصوت) — مقدرش أسترجعها.`);
+                            textBuf.push(`*⌛ ${item.time}*\n🔇 رسالة غير مدعومة، مش هقدر أسترجعها.`);
                         } else {
-                            textBuf.push(`⏱️ [${item.time}]\n${item.content || ''}`);
+                            textBuf.push(`*⌛ ${item.time}*\n${item.content || ''}`);
                         }
                         continue;
                     }
@@ -556,7 +621,7 @@ module.exports = {
                     try { ok = await resendItem(sock, groupJid, item); } catch (e) { console.error('[رادار] فشل إرسال:', item.type, e.message); }
                     if (!ok) {
                         const t = TYPES[item.type] || TYPES.text;
-                        textBuf.push(`⏱️ [${item.time}]\n${t.icon} ${t.name.replace(/ات$|ات$/, '')} محذوف — ما اتحفظش (كبير أو فشل التحميل أو اتمسح من الذاكرة).${item.content ? '\n' + item.content : ''}`);
+                        textBuf.push(`*⌛ ${item.time}*\n${t.icon} ${t.name} محذوف، ما اتحفظش.${item.content ? '\n' + item.content : ''}`);
                     } else {
                         await sleep(SEND_DELAY);
                     }
@@ -565,7 +630,7 @@ module.exports = {
                 return;
             }
 
-            /* ---------- الوضع العادي: ملخص + النصوص ---------- */
+            /* ---------- السجل + زرين ---------- */
             const { lines, lost } = countsOf(userMessages);
             const prefixFor = (i) => (i.type === 'text' || MEDIA_TYPES.has(i.type)) ? `${(TYPES[i.type] || TYPES.text).icon} ` : '';
             const textItems = userMessages
@@ -573,29 +638,37 @@ module.exports = {
                 .slice(-MAX_TEXT_LINES);
             const unsupported = userMessages.filter(i => i.type === 'unsupported').length;
 
-            let summary = `╔══════════════════════╗\n`;
-            summary += `   🎯 *سجل المحذوفات* 🎯\n`;
-            summary += `╚══════════════════════╝\n`;
-            summary += `👤 *العضو:* @${targetDigits}\n`;
-            summary += `📊 *الإجمالي:* ${userMessages.length}\n${lines.join('\n')}\n`;
-            if (lost) summary += `⚠️ منهم ${lost} ملف ما اتحفظش (كبير أو فشل التحميل).\n`;
-            if (unsupported) summary += `🔇 ${unsupported} رسالة غير مدعومة (غالباً ستيكر بصوت، واتساب بيبعتها بصيغة البوت مش بيقراها).\n`;
-            summary += `──────────────────────\n\n`;
+            let summary = `${FRAME_TOP}\n\n`;
+            summary += `*👤 العضو:* @${targetDigits}\n`;
+            summary += `*📊 الإجمالي:* ${userMessages.length}\n\n`;
+            summary += `${SEP}\n\n`;
+            summary += `*⌯ المحتوى:*\n${lines.join('\n')}\n`;
+            if (lost) summary += `\n⚠️ منهم ${lost} ملف ما اتحفظش (كبير أو فشل تحميل).\n`;
+            if (unsupported) summary += `🔇 ${unsupported} رسالة غير مدعومة.\n`;
+            summary += `\n${SEP}\n\n`;
 
             if (textItems.length) {
+                summary += `*⌯ آخر النصوص:*\n\n`;
                 textItems.forEach((item) => {
-                    summary += `⏱️ [${item.time}]\n`;
+                    summary += `*⌛ ${item.time}*\n`;
                     summary += `${prefixFor(item)}${item.content}\n`;
-                    summary += `──────────────────────\n`;
+                    summary += `${SEP}\n`;
                 });
             } else {
-                summary += `ℹ️ مفيش نصوص محذوفة مسجلة.\n`;
+                summary += `*⌯ آخر النصوص:* مفيش.\n`;
             }
-            summary += `\n💡 *الاسترجاع:*\n`;
-            summary += `▫️ \`.المحذوف كل\` ➔ كل حاجة بالترتيب\n`;
-            summary += `▫️ \`.المحذوف ستيكر\` / \`صور\` / \`فيديو\` / \`صوت\` / \`ملفات\` / \`ميديا\``;
 
-            await sock.sendMessage(groupJid, { text: summary, mentions: [mentionJid] }).catch(() => {});
+            summary += `\n${FRAME_BOT}`;
+
+            const buttons = [
+                { display_text: '🗑️ المحذوف', id: `${P()}المحذوف كل ${targetDigits}` },
+                { display_text: '🎬 المحذوف ميديا', id: `${P()}المحذوف ميديا ${targetDigits}` }
+            ];
+
+            const sent = await sendInteractive(sock, groupJid, summary, buttons, [mentionJid]).catch(() => false);
+            if (!sent) {
+                await sock.sendMessage(groupJid, { text: summary, mentions: [mentionJid] }).catch(() => {});
+            }
 
         } catch (err) {
             console.error('[رادار] خطأ:', err);
