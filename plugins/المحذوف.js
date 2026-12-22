@@ -2,7 +2,20 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const baileys = require('@whiskeysockets/baileys');
-const { isElite } = require('../haykala/elite');
+// النخبة: بنقراها بأي شكل متصدّر من elite.js (isElite أو eliteNumbers)
+const eliteMod = (() => { try { return require('../haykala/elite') || {}; } catch (e) { return {}; } })();
+const ELITE_NUMBERS = new Set(
+    (Array.isArray(eliteMod.eliteNumbers) ? eliteMod.eliteNumbers : (Array.isArray(eliteMod) ? eliteMod : []))
+        .map(n => String(n).replace(/[^0-9]/g, '')).filter(Boolean)
+);
+function isElite(num) {
+    const n = String(num || '').replace(/[^0-9]/g, '');
+    if (!n) return false;
+    if (typeof eliteMod.isElite === 'function') {
+        try { if (eliteMod.isElite(n)) return true; } catch (e) {}
+    }
+    return ELITE_NUMBERS.has(n);
+}
 
 const { downloadContentFromMessage, proto, generateWAMessageFromContent } = baileys;
 
@@ -36,6 +49,8 @@ const BRAND = '𝑺𝑨𝑲𝑨 𝑩𝑶𝑻';
 const FRAME_TOP = '*˼‏🛡️˹ رادار المحذوفات ↶*\n*‏⎔ ٠ ┈─ ━╼ • ◞🕊️◜ • ╾━ ─┈‏ ٠ ⎔*';
 const FRAME_BOT = '*‏⎔ ٠ ┈─ ━╼ • ◞🕊️◜ • ╾━ ─┈‏ ٠ ⎔*\n> *𝑆𝐴𝐾𝐴 𝐵𝑂𝑇*';
 const SEP = '*┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈*';
+const DOT = '❯';
+const TITLE = '❖';
 
 const TYPES = {
     text:            { icon: '💬', name: 'نصوص' },
@@ -140,6 +155,9 @@ function markRevoked(id) {
 // تحميلات الميديا الجارية (عشان نستناها لو الرسالة اتمسحت بسرعة)
 const pending = new Map();
 
+// أرقام وصل إشعار حذفها قبل ما الرسالة نفسها تتسجل
+const revokeSeen = new Set();
+
 // تنظيف الميديا القديمة (كل ساعة، أكتر من 72 ساعة)
 function purgeOldMedia() {
     try {
@@ -239,9 +257,21 @@ async function downloadBuffer(media) {
 /* ================= التسجيل ================= */
 async function saveDeleted(msgId) {
     if (!msgId || revoked.has(msgId)) return;
-    const cached = liveCache[msgId];
-    if (!cached) return;
 
+    let cached = liveCache[msgId];
+
+    // لو الحذف وصل قبل ما الرسالة تتسجل (حذف في نفس الثانية)، بنستناها بدل ما نضيّعها
+    if (!cached) {
+        revokeSeen.add(msgId);
+        const deadline = Date.now() + 2000;
+        while (Date.now() < deadline) {
+            await sleep(25);
+            if (liveCache[msgId]) { cached = liveCache[msgId]; break; }
+        }
+        if (!cached) return;                  // مش هتيجي، بنسيبها
+    }
+
+    revokeSeen.delete(msgId);
     markRevoked(msgId);                       // نعلّم فوراً عشان الأحداث المكررة
 
     // لو الميديا لسه بتتحمّل، استنى (لحد 8 ثواني)
@@ -338,6 +368,12 @@ async function handleIncoming(m, type) {
     liveCache[id] = entry;
     if (++inserts % 50 === 0) pruneLive();
     scheduleLiveSave();
+
+    // لو إشعار الحذف كان سبق الرسالة، نسجّلها فوراً
+    if (revokeSeen.has(id)) {
+        revokeSeen.delete(id);
+        setTimeout(() => { saveDeleted(id).catch(() => {}); }, 0);
+    }
 
     if (media) {
         // حجم الملف ممكن يجي كـ Long مش رقم، فنحوّله كنص الأول
@@ -606,23 +642,26 @@ function navButtons(c, { texts = true, media = true, home = true } = {}) {
     return b;
 }
 
-const memberLine = (c) => `*👤 العضو:* ${c.tagText}${c.name ? ` (${cut(c.name, 18)})` : ''}`;
+const memberLine = (c) => `*⌁ العضو* ❯ ${c.tagText}${c.name ? ` (${cut(c.name, 18)})` : ''}`;
 
 function sendHome(c) {
     const last = c.items[c.items.length - 1];
     let t = `${FRAME_TOP}\n\n`;
     t += `${memberLine(c)}\n`;
-    t += `*📊 الإجمالي:* ${c.items.length}`;
-    if (last) t += `\n*🕒 آخر حذف:* ${fmtTime(last)}`;
+    t += `*⌁ الإجمالي* ❯ *${c.items.length}*`;
+    if (last) t += `\n*⌁ آخر حذف* ❯ ${fmtTime(last)}`;
     t += `\n\n${SEP}\n\n`;
-    t += `*📝 النصوص:* ${c.s.texts.length}\n\n`;
-    t += `*🎬 الميديا:* ${c.s.mediaCount}\n`;
-    for (const [k, g] of Object.entries(MEDIA_GROUPS)) {
-        if (c.s.groups[k]) t += `   ${g.icon} ${g.name}: ${c.s.groups[k].length}\n`;
+    t += `*${TITLE} المحتوى*\n\n`;
+    t += `📝 *النصوص* ❯ ${c.s.texts.length}\n`;
+    t += `🎬 *الميديا* ❯ ${c.s.mediaCount}`;
+    const kinds = Object.entries(MEDIA_GROUPS).filter(([k]) => c.s.groups[k]);
+    if (kinds.length) {
+        t += `\n`;
+        for (const [k, g] of kinds) t += `      ⌲ ${g.icon} ${g.name} ❯ ${c.s.groups[k].length}\n`;
     }
-    if (c.s.lost) t += `\n⚠️ ${c.s.lost} ملف ما اتحفظ`;
-    if (c.s.unsupported) t += `\n🔇 ${c.s.unsupported} رسالة غير مدعومة`;
-    t += `\n\n${SEP}\n\n👇 اختار القسم\n\n${FRAME_BOT}`;
+    if (c.s.lost) t += `\n⚠️ *${c.s.lost}* ملف ما اتحفظ`;
+    if (c.s.unsupported) t += `\n🔇 *${c.s.unsupported}* رسالة غير مدعومة`;
+    t += `\n\n${SEP}\n\n*${DOT} اختار القسم من الأزرار تحت*\n\n${FRAME_BOT}`;
     return sendFlow(c.sock, c.jid, t, navButtons(c, { home: false }), [c.tagJid]);
 }
 
@@ -652,8 +691,9 @@ function showTexts(c, page) {
     page = Math.min(Math.max(1, page || 1), pages.length);
     const blocks = pages[page - 1].slice().reverse();      // داخل الصفحة: من الأقدم للأحدث
     let t = `${FRAME_TOP}\n\n`;
-    t += `*📝 النصوص المحذوفة* — ${page}/${pages.length}\n${memberLine(c)}\n\n${SEP}\n\n`;
-    t += blocks.join(`\n${SEP}\n`);
+    t += `*${TITLE} النصوص المحذوفة*  ⌁  *${page}* من *${pages.length}*\n`;
+    t += `${memberLine(c)}\n\n${SEP}\n\n`;
+    t += blocks.join(`\n\n${SEP}\n\n`);
     t += `\n\n${FRAME_BOT}`;
 
     const buttons = [];
@@ -676,12 +716,13 @@ function sendMediaMenu(c) {
     }
     rows.push({ title: cut(`📦 كل الميديا (${c.s.mediaCount})`, 24), description: 'كل الأنواع بالترتيب', id: idOf(c, 'ميديا الكل') });
 
-    let t = `${FRAME_TOP}\n\n*🎬 الميديا المحذوفة*\n${memberLine(c)}\n\n${SEP}\n\n`;
+    let t = `${FRAME_TOP}\n\n`;
+    t += `*${TITLE} الميديا المحذوفة*\n${memberLine(c)}\n\n${SEP}\n\n`;
     for (const [k, g] of Object.entries(MEDIA_GROUPS)) {
-        if (c.s.groups[k]) t += `${g.icon} ${g.name}: ${c.s.groups[k].length}\n`;
+        if (c.s.groups[k]) t += `${g.icon} *${g.name}* ❯ ${c.s.groups[k].length}\n`;
     }
-    if (c.s.lost) t += `\n⚠️ ${c.s.lost} ملف ما اتحفظ`;
-    t += `\n\n👇 اختار النوع\n\n${FRAME_BOT}`;
+    if (c.s.lost) t += `\n⚠️ *${c.s.lost}* ملف ما اتحفظ`;
+    t += `\n\n${SEP}\n\n*${DOT} اختار النوع من الأزرار تحت*\n\n${FRAME_BOT}`;
 
     const buttons = [
         { name: 'single_select', params: { title: '🎬 اختار النوع', sections: [{ title: 'نوع الميديا', rows }] } },
@@ -814,13 +855,14 @@ module.exports = {
 
             if (!digits) {
                 let t = `${FRAME_TOP}\n\n`;
-                t += `*⌯ الطريقة:*\nاعمل *Reply* على رسالة من العضو (أو *Mention*) واكتب الأمر.\n\n${SEP}\n\n`;
-                t += `*⌯ الأوامر:*\n`;
-                t += `*⌲* ${P()}المحذوف ➜ الشاشة الرئيسية بالأزرار\n`;
-                t += `*⌲* ${P()}المحذوف نصوص ➜ النصوص المحذوفة\n`;
-                t += `*⌲* ${P()}المحذوف ميديا ➜ قايمة الميديا\n`;
-                t += `*⌲* ${P()}المحذوف ستيكر / صور / فيديو / صوت / ملفات\n`;
-                t += `*⌲* ${P()}المحذوف حذف ➜ تفريغ سجل العضو\n\n`;
+                t += `*${TITLE} الطريقة*\n\n`;
+                t += `اعمل *Reply* على رسالة من العضو، أو اعمله *Mention*، وبعدها اكتب الأمر.\n\n${SEP}\n\n`;
+                t += `*${TITLE} الأوامر*\n\n`;
+                t += `⌲ ${P()}المحذوف  ⌁  الشاشة الرئيسية بالأزرار\n`;
+                t += `⌲ ${P()}المحذوف نصوص  ⌁  النصوص المحذوفة\n`;
+                t += `⌲ ${P()}المحذوف ميديا  ⌁  قايمة الميديا\n`;
+                t += `⌲ ${P()}المحذوف ستيكر / صور / فيديو / صوت / ملفات\n`;
+                t += `⌲ ${P()}المحذوف حذف  ⌁  تفريغ سجل العضو\n\n`;
                 t += FRAME_BOT;
                 return await plain(sock, jid, t, [], quoted);
             }
@@ -831,7 +873,7 @@ module.exports = {
             if (mode === 'clear') {
                 const n = clearFor(jid, set);
                 const tagJid = rawJid || `${digits}@s.whatsapp.net`;
-                const t = `${FRAME_TOP}\n\n*🗑️ تم تفريغ السجل*\n\n*👤 العضو:* @${dg(tagJid)}\n*📦 اتمسح:* ${n}\n\n${FRAME_BOT}`;
+                const t = `${FRAME_TOP}\n\n*🗑️ تم تفريغ السجل*\n\n*⌁ العضو* ❯ @${dg(tagJid)}\n*⌁ اتمسح* ❯ *${n}*\n\n${FRAME_BOT}`;
                 return await plain(sock, jid, t, [tagJid], quoted);
             }
 
@@ -839,7 +881,7 @@ module.exports = {
             const tagJid = items.slice().reverse().find(i => i.jid)?.jid || rawJid || `${digits}@s.whatsapp.net`;
 
             if (!items.length) {
-                let t = `${FRAME_TOP}\n\n*📭 لا يوجد شيء مسجّل*\n\n*👤 العضو:* @${dg(tagJid)}\n\n${SEP}\n\n`;
+                let t = `${FRAME_TOP}\n\n*📭 لا يوجد شيء مسجّل*\n\n*⌁ العضو* ❯ @${dg(tagJid)}\n\n${SEP}\n\n`;
                 t += `الرادار بيسجّل من لحظة تشغيل البوت، وبيمسك *حذف للجميع* بس.\n\n${FRAME_BOT}`;
                 return await plain(sock, jid, t, [tagJid], quoted);
             }
