@@ -1,8 +1,14 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
+const baileys = require('@whiskeysockets/baileys');
 const { isElite } = require('../haykala/elite');
+
+const { downloadContentFromMessage, proto, generateWAMessageFromContent } = baileys;
+
+let config = {};
+try { config = require('../config') || {}; } catch (e) { config = {}; }
+const P = () => (config.prefix || '.');
 
 // لو DELETED_DIR موجود (Railway Volume) الداتا بتتحفظ فيه، وإلا في فولدر data
 const dataDir = process.env.DELETED_DIR || path.join(__dirname, '..', 'data');
@@ -14,15 +20,26 @@ const revokedFile = path.join(dataDir, 'revokedIds.json');
 /* ================= الإعدادات ================= */
 const WRAPPERS = ['ephemeralMessage', 'viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension', 'documentWithCaptionMessage'];
 const MAX_MEDIA_BYTES = 30 * 1024 * 1024;
-const MAX_LIVE = 1500;
-const MAX_REVOKED = 3000;
-const MAX_PER_USER = 300;      // أقصى عدد عناصر محفوظة لكل عضو
-const MAX_RESTORE = 25;        // أقصى عدد عناصر ترجع في أمر واحد
-const MAX_TEXT_LINES = 30;
+const MAX_LIVE = 3000;                    // أقصى عدد رسايل في الكاش الحي
+const LIVE_MAX_AGE = 72 * 60 * 60 * 1000; // الكاش الحي بيتنضّف بعد 72 ساعة
+const MAX_REVOKED = 5000;
+const MAX_PER_USER = 400;                 // أقصى عدد عناصر محفوظة لكل عضو
+const MAX_STORED_TEXT = 4000;
+const SAVE_DELAY = 5000;
+const MEDIA_PAGE = 8;                     // عدد عناصر الميديا في كل ضغطة
+const TEXT_PAGE_ITEMS = 6;                // أقصى عدد نصوص في الصفحة
+const TEXT_PAGE_CHARS = 640;              // أقصى طول للنصوص في الصفحة
+const TEXT_CUT = 260;                     // أقصى طول للنص الواحد
 const SEND_DELAY = 700;
+
+const BRAND = '𝑺𝑨𝑲𝑨 𝑩𝑶𝑻';
+const FRAME_TOP = '*˼‏🛡️˹ رادار المحذوفات ↶*\n*‏⎔ ٠ ┈─ ━╼ • ◞🕊️◜ • ╾━ ─┈‏ ٠ ⎔*';
+const FRAME_BOT = '*‏⎔ ٠ ┈─ ━╼ • ◞🕊️◜ • ╾━ ─┈‏ ٠ ⎔*\n> *𝑆𝐴𝐾𝐴 𝐵𝑂𝑇*';
+const SEP = '*┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈*';
 
 const TYPES = {
     text:            { icon: '💬', name: 'نصوص' },
+    pollMessage:     { icon: '📊', name: 'استطلاعات' },
     imageMessage:    { icon: '🖼️', name: 'صور' },
     videoMessage:    { icon: '🎥', name: 'فيديوهات' },
     audioMessage:    { icon: '🎙️', name: 'صوتيات' },
@@ -30,16 +47,44 @@ const TYPES = {
     documentMessage: { icon: '📎', name: 'ملفات' },
     contactMessage:  { icon: '👤', name: 'جهات اتصال' },
     locationMessage: { icon: '📍', name: 'مواقع' },
-    pollMessage:     { icon: '📊', name: 'استطلاعات' },
-    unsupported:     { icon: '🔇', name: 'رسائل غير مدعومة' }
+    unsupported:     { icon: '🔇', name: 'غير مدعومة' }
 };
-const MEDIA_TYPES = new Set(['imageMessage', 'videoMessage', 'audioMessage', 'stickerMessage', 'documentMessage']);
+
+const MEDIA_GROUPS = {
+    imageMessage:    { icon: '🖼️', name: 'صور',          alias: 'صور',   types: ['imageMessage'] },
+    videoMessage:    { icon: '🎥', name: 'فيديوهات',     alias: 'فيديو', types: ['videoMessage'] },
+    audioMessage:    { icon: '🎙️', name: 'صوتيات',      alias: 'صوت',   types: ['audioMessage'] },
+    stickerMessage:  { icon: '🎭', name: 'ستيكرات',      alias: 'ستيكر', types: ['stickerMessage'] },
+    documentMessage: { icon: '📎', name: 'ملفات',        alias: 'ملفات', types: ['documentMessage'] },
+    other:           { icon: '📍', name: 'جهات ومواقع',  alias: 'اخري',  types: ['contactMessage', 'locationMessage'] }
+};
+const ALL_MEDIA_TYPES = new Set(Object.values(MEDIA_GROUPS).flatMap(g => g.types));
+const FILE_TYPES = new Set(['imageMessage', 'videoMessage', 'audioMessage', 'stickerMessage', 'documentMessage']);
+const TEXT_TYPES = new Set(['text', 'pollMessage']);
+
+const ALIASES = {
+    imageMessage:    ['صور', 'صوره', 'صورة'],
+    videoMessage:    ['فيديو', 'فيديوهات', 'ڤيديو', 'فديو'],
+    audioMessage:    ['صوت', 'فويس', 'فويسات', 'صوتيات', 'ڤويس', 'صوتي'],
+    stickerMessage:  ['ستيكر', 'استيكر', 'ستيكرات', 'استيكرات', 'ملصق', 'ملصقات'],
+    documentMessage: ['ملف', 'ملفات'],
+    other:           ['اخري', 'اخرى', 'جهات', 'مواقع', 'موقع']
+};
+
+const norm = s => String(s || '').toLowerCase().replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي').trim();
+const dg = j => String(j || '').split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const cut = (s, n) => {
+    s = String(s || '').replace(/\n{3,}/g, '\n\n').trim();
+    return s.length > n ? s.slice(0, n - 1) + '…' : s;
+};
+
+const ALIAS_MAP = {};
+for (const [k, list] of Object.entries(ALIASES)) for (const a of list) ALIAS_MAP[norm(a)] = k;
 
 try { fs.mkdirSync(mediaCacheDir, { recursive: true }); } catch (e) {}
 
-const norm = s => String(s || '').toLowerCase().replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي').trim();
-
-/* ---------- ملفات JSON ---------- */
+/* ================= ملفات JSON ================= */
 function readJson(filePath, fallback = {}) {
     try {
         if (!fs.existsSync(filePath)) return fallback;
@@ -52,24 +97,37 @@ function readJson(filePath, fallback = {}) {
 
 function writeJson(filePath, data) {
     try {
-        const tempPath = `${filePath}.${Date.now()}.tmp`;
-        fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf8');
-        fs.renameSync(tempPath, filePath);
+        const tmp = `${filePath}.${process.pid}.tmp`;
+        fs.writeFileSync(tmp, JSON.stringify(data), 'utf8');
+        fs.renameSync(tmp, filePath);
     } catch (e) {
         console.error('[رادار] فشل الحفظ:', e.message);
     }
 }
 
-// الكاش الحي في الذاكرة، ويتحفظ على الديسك كل 3 ثواني بالكتير
+/* ================= الكاش الحي ================= */
 let liveCache = readJson(liveCacheFile);
 let saveTimer = null;
-function scheduleLiveSave() {
-    if (saveTimer) return;
-    saveTimer = setTimeout(() => {
-        saveTimer = null;
-        writeJson(liveCacheFile, liveCache);
-    }, 3000);
+let inserts = 0;
+
+function flushLive() { saveTimer = null; writeJson(liveCacheFile, liveCache); }
+function scheduleLiveSave() { if (!saveTimer) saveTimer = setTimeout(flushLive, SAVE_DELAY); }
+
+function pruneLive() {
+    const now = Date.now();
+    let changed = false;
+    for (const [id, e] of Object.entries(liveCache)) {
+        if (e && e.ts && now - e.ts > LIVE_MAX_AGE) { delete liveCache[id]; changed = true; }
+    }
+    const keys = Object.keys(liveCache);
+    if (keys.length > MAX_LIVE) {
+        for (const k of keys.slice(0, keys.length - MAX_LIVE)) delete liveCache[k];
+        changed = true;
+    }
+    if (changed) scheduleLiveSave();
 }
+pruneLive();
+setInterval(pruneLive, 30 * 60 * 1000).unref();
 
 // أرقام الرسايل اللي اتسجلت كمحذوفة (عشان ما تتسجلش تاني لو الحدث اتكرر)
 const revokedList = readJson(revokedFile, []);
@@ -82,31 +140,27 @@ function markRevoked(id) {
 // تحميلات الميديا الجارية (عشان نستناها لو الرسالة اتمسحت بسرعة)
 const pending = new Map();
 
-/* ---------- تنظيف الميديا القديمة (كل ساعة، أكتر من 72 ساعة) ---------- */
+// تنظيف الميديا القديمة (كل ساعة، أكتر من 72 ساعة)
 function purgeOldMedia() {
     try {
         const now = Date.now();
-        const maxAge = 72 * 60 * 60 * 1000;
         for (const file of fs.readdirSync(mediaCacheDir)) {
-            const filePath = path.join(mediaCacheDir, file);
-            if (now - fs.statSync(filePath).mtimeMs > maxAge) fs.unlinkSync(filePath);
+            const fp = path.join(mediaCacheDir, file);
+            if (now - fs.statSync(fp).mtimeMs > LIVE_MAX_AGE) fs.unlinkSync(fp);
         }
     } catch (e) {}
 }
 setTimeout(purgeOldMedia, 4000);
 setInterval(purgeOldMedia, 60 * 60 * 1000).unref();
 
-/* ---------- أدوات الرسائل ---------- */
+/* ================= أدوات الرسائل ================= */
 function unwrap(message) {
     let inner = message;
     let changed = true;
     while (changed) {
         changed = false;
         for (const w of WRAPPERS) {
-            if (inner?.[w]?.message) {
-                inner = inner[w].message;
-                changed = true;
-            }
+            if (inner?.[w]?.message) { inner = inner[w].message; changed = true; }
         }
     }
     return inner || {};
@@ -182,32 +236,37 @@ async function downloadBuffer(media) {
     return buffer.length > 0 ? buffer : null;
 }
 
-/* ---------- تسجيل الرسالة المحذوفة ---------- */
+/* ================= التسجيل ================= */
 async function saveDeleted(msgId) {
-    if (!msgId || revoked.has(msgId)) return;     // اتسجلت قبل كده
+    if (!msgId || revoked.has(msgId)) return;
     const cached = liveCache[msgId];
     if (!cached) return;
 
-    markRevoked(msgId);                           // نعلّم فوراً عشان الأحداث المكررة
+    markRevoked(msgId);                       // نعلّم فوراً عشان الأحداث المكررة
 
     // لو الميديا لسه بتتحمّل، استنى (لحد 8 ثواني)
     const p = pending.get(msgId);
-    if (p) await Promise.race([p, new Promise(r => setTimeout(r, 8000))]);
+    if (p) await Promise.race([p, sleep(8000)]);
 
     delete liveCache[msgId];
     scheduleLiveSave();
 
     const { chatId, storageKey, ...rest } = cached;
-    const deletedData = readJson(deletedFile);
-    if (!deletedData[chatId]) deletedData[chatId] = {};
-    if (!deletedData[chatId][storageKey]) deletedData[chatId][storageKey] = [];
+    const data = readJson(deletedFile);
+    if (!data[chatId]) data[chatId] = {};
+    if (!data[chatId][storageKey]) data[chatId][storageKey] = [];
 
-    let list = deletedData[chatId][storageKey];
+    let list = data[chatId][storageKey];
     list.push({ id: msgId, ...rest });
-    if (list.length > MAX_PER_USER) list = list.slice(-MAX_PER_USER);
-    deletedData[chatId][storageKey] = list;
+    if (list.length > MAX_PER_USER) {
+        for (const old of list.slice(0, list.length - MAX_PER_USER)) {
+            if (old.mediaFileName) { try { fs.unlinkSync(path.join(mediaCacheDir, old.mediaFileName)); } catch (e) {} }
+        }
+        list = list.slice(-MAX_PER_USER);
+    }
+    data[chatId][storageKey] = list;
 
-    writeJson(deletedFile, deletedData);
+    writeJson(deletedFile, data);
     console.log(`[رادار] تم تسجيل محذوف (${rest.type}) من ${storageKey}${rest.mediaFileName ? ' (مع ملف)' : ''}`);
 }
 
@@ -227,17 +286,19 @@ async function handleIncoming(m, type) {
     const id = m.key.id;
     if (!id || revoked.has(id) || liveCache[id]) return;
 
+    // كل أرقام صاحب الرسالة (LID والتليفون) عشان نلمّ سجله كله مهما اتبعت بأنهي شكل
     const rawSender = m.key.participant || m.participant || chatId;
-    const senderClean = rawSender.split('@')[0].split(':')[0];
-    const storageKey = senderClean + '@s.whatsapp.net';
-    const mentionJid = senderClean + (rawSender.includes('@lid') ? '@lid' : '@s.whatsapp.net');
+    const ids = [...new Set([dg(m.key.participant), dg(m.key.participantAlt), dg(m.participant)].filter(Boolean))];
+    const pnJid = [m.key.participantAlt, m.key.participant, m.participant].find(x => String(x || '').endsWith('@s.whatsapp.net'));
+    const storageKey = (dg(pnJid) || dg(rawSender)) + '@s.whatsapp.net';
+    const mentionJid = dg(rawSender) + (String(rawSender).includes('@lid') ? '@lid' : '@s.whatsapp.net');
 
     const c = unwrap(m.message);
     const media = getMedia(c);
     const extra = media ? null : getExtra(c);
     const text = c.conversation || c.extendedTextMessage?.text || '';
     const caption = c.imageMessage?.caption || c.videoMessage?.caption || c.documentMessage?.caption || c.ptvMessage?.caption || '';
-    const content = text || caption || (extra ? extra.content : '');
+    const content = String(text || caption || (extra ? extra.content : '')).slice(0, MAX_STORED_TEXT);
 
     if (process.env.RADAR_DEBUG === '1' && !content) {
         let raw = '';
@@ -247,7 +308,7 @@ async function handleIncoming(m, type) {
 
     let kind = media ? media.type : (extra ? extra.type : (content ? 'text' : null));
     if (!kind) {
-        // رسالة وصلت من غير أي محتوى مقروء (غالباً ستيكر بصوت): نسجّلها كـ "غير مدعومة" عشان نعرف إنها اتحذفت
+        // رسالة وصلت من غير أي محتوى مقروء (غالباً ستيكر بصوت): نسجّلها كـ "غير مدعومة"
         const keys = Object.keys(c).filter(k => k !== 'senderKeyDistributionMessage');
         if (keys.length === 1 && keys[0] === 'messageContextInfo') kind = 'unsupported';
     }
@@ -256,6 +317,8 @@ async function handleIncoming(m, type) {
     const entry = {
         chatId,
         storageKey,
+        ids,
+        name: m.pushName || '',
         jid: mentionJid,
         type: kind,
         content,
@@ -273,8 +336,7 @@ async function handleIncoming(m, type) {
     };
 
     liveCache[id] = entry;
-    const keys = Object.keys(liveCache);
-    if (keys.length > MAX_LIVE) delete liveCache[keys[0]];
+    if (++inserts % 50 === 0) pruneLive();
     scheduleLiveSave();
 
     if (media) {
@@ -307,11 +369,10 @@ async function handleIncoming(m, type) {
     }
 }
 
-/* ---------- تشغيل المراقبة (مرة واحدة لكل اتصال) ---------- */
+/* ================= تشغيل المراقبة (مرة واحدة لكل اتصال) ================= */
 function startListener(sock) {
     const ev = sock?.ev;
     if (!ev) return;
-    // بنعرّف الاتصال من الـ ev (مش من sock) عشان النسخ المعدّلة من sock ما تسجّلش تاني
     globalThis.__radarEvs = globalThis.__radarEvs || new WeakSet();
     if (globalThis.__radarEvs.has(ev)) return;
     globalThis.__radarEvs.add(ev);
@@ -335,41 +396,169 @@ function startListener(sock) {
     console.log('[رادار] تم تشغيل مراقبة المحذوفات');
 }
 
-/* ---------- أدوات العرض والاسترجاع ---------- */
-const hasFile = (item) => !!(item.mediaFileName && fs.existsSync(path.join(mediaCacheDir, item.mediaFileName)));
-const readMedia = (item) => {
+/* ================= الاستعلام (هوية العضو + جمع السجل) ================= */
+const metaCache = new Map();
+async function getMeta(sock, jid) {
+    const hit = metaCache.get(jid);
+    if (hit && Date.now() - hit.t < 60000) return hit.meta;
     try {
-        if (!hasFile(item)) return null;
-        const buf = fs.readFileSync(path.join(mediaCacheDir, item.mediaFileName));
+        const meta = await sock.groupMetadata(jid);
+        metaCache.set(jid, { t: Date.now(), meta });
+        return meta;
+    } catch (e) {
+        return hit ? hit.meta : null;
+    }
+}
+
+async function resolveIds(sock, groupJid, digits) {
+    const set = new Set([digits]);
+    const meta = await getMeta(sock, groupJid);
+    for (const p of meta?.participants || []) {
+        const f = [p.id, p.lid, p.phoneNumber, p.jid].map(dg).filter(Boolean);
+        if (f.some(x => set.has(x))) f.forEach(x => set.add(x));
+    }
+    return set;
+}
+
+// بيلمّ سجل العضو من كل المفاتيح اللي ممكن يكون اتسجّل تحتها
+function matches(it, keyDigits, set, tails) {
+    if (Array.isArray(it.ids) && it.ids.length) return it.ids.some(x => set.has(x));
+    return set.has(keyDigits) || (keyDigits.length >= 9 && tails.includes(keyDigits.slice(-9)));
+}
+
+function collect(groupJid, set) {
+    const data = readJson(deletedFile)[groupJid] || {};
+    const tails = [...set].filter(x => x.length >= 9).map(x => x.slice(-9));
+    const out = [];
+    const seen = new Set();
+    for (const [key, list] of Object.entries(data)) {
+        const kd = dg(key);
+        for (const it of list || []) {
+            if (!matches(it, kd, set, tails)) continue;
+            if (it.id) { if (seen.has(it.id)) continue; seen.add(it.id); }
+            out.push(it);
+        }
+    }
+    out.sort((a, b) => (a.ts || 0) - (b.ts || 0));
+    return out;
+}
+
+function clearFor(groupJid, set) {
+    const all = readJson(deletedFile);
+    const data = all[groupJid] || {};
+    const tails = [...set].filter(x => x.length >= 9).map(x => x.slice(-9));
+    let removed = 0;
+    for (const key of Object.keys(data)) {
+        const kd = dg(key);
+        const keep = [];
+        for (const it of data[key] || []) {
+            if (matches(it, kd, set, tails)) {
+                removed++;
+                if (it.mediaFileName) { try { fs.unlinkSync(path.join(mediaCacheDir, it.mediaFileName)); } catch (e) {} }
+            } else keep.push(it);
+        }
+        data[key] = keep;
+    }
+    all[groupJid] = data;
+    writeJson(deletedFile, all);
+    return removed;
+}
+
+const hasFile = (it) => !!(it.mediaFileName && fs.existsSync(path.join(mediaCacheDir, it.mediaFileName)));
+const readMedia = (it) => {
+    try {
+        if (!hasFile(it)) return null;
+        const buf = fs.readFileSync(path.join(mediaCacheDir, it.mediaFileName));
         return buf.length ? buf : null;
     } catch (e) { return null; }
 };
 
-function dedupe(list) {
-    const seen = new Set();
-    return list.filter(i => {
-        if (!i.id) return true;
-        if (seen.has(i.id)) return false;
-        seen.add(i.id);
-        return true;
-    });
-}
-
-function countsOf(list) {
-    const counts = {};
-    let lost = 0;
-    for (const i of list) {
-        const t = TYPES[i.type] ? i.type : 'text';
-        counts[t] = (counts[t] || 0) + 1;
-        if (MEDIA_TYPES.has(t) && !hasFile(i)) lost++;
+function fmtTime(it) {
+    if (it.ts) {
+        try {
+            return new Intl.DateTimeFormat('ar-EG', { timeZone: 'Africa/Cairo', hour: 'numeric', minute: '2-digit', day: 'numeric', month: 'short' }).format(new Date(it.ts));
+        } catch (e) {}
     }
-    const lines = Object.keys(TYPES).filter(t => counts[t]).map(t => `${TYPES[t].icon} ${TYPES[t].name}: ${counts[t]}`);
-    return { counts, lines, lost };
+    return it.time || '';
 }
 
-// بيرجّع العنصر للشات. بيرجّع true لو نجح
+function summarize(items) {
+    const texts = items.filter(i => TEXT_TYPES.has(i.type));
+    const groups = {};
+    let lost = 0;
+    let unsupported = 0;
+    for (const i of items) {
+        if (i.type === 'unsupported') { unsupported++; continue; }
+        for (const [k, g] of Object.entries(MEDIA_GROUPS)) {
+            if (g.types.includes(i.type)) {
+                (groups[k] = groups[k] || []).push(i);
+                if (FILE_TYPES.has(i.type) && !hasFile(i)) lost++;
+            }
+        }
+    }
+    const mediaCount = Object.values(groups).reduce((n, l) => n + l.length, 0);
+    return { texts, groups, mediaCount, lost, unsupported };
+}
+
+/* ================= الإرسال ================= */
+// رسالة عادية (linkPreview: عشان تفضل نص عادي حتى لو فيه أزرار تلقائية في الهاندلر)
+function plain(sock, jid, text, mentions, quoted) {
+    return sock.sendMessage(jid, { text, mentions: mentions || [], linkPreview: undefined }, quoted ? { quoted } : undefined);
+}
+
+const qr = (text, id) => ({ name: 'quick_reply', params: { display_text: text, id } });
+
+function fallbackLines(buttons) {
+    const out = [];
+    for (const b of buttons) {
+        if (b.name === 'quick_reply') out.push(`${b.params.display_text}: ${b.params.id}`);
+        if (b.name === 'single_select') for (const s of b.params.sections) for (const r of s.rows) out.push(`${r.title}: ${r.id}`);
+    }
+    return out.join('\n');
+}
+
+async function sendFlow(sock, jid, text, buttons, mentions) {
+    try {
+        const interactive = {
+            body: proto.Message.InteractiveMessage.Body.create({ text }),
+            footer: proto.Message.InteractiveMessage.Footer.create({ text: BRAND }),
+            nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
+                buttons: buttons.map(b => ({ name: b.name, buttonParamsJson: JSON.stringify(b.params) }))
+            }),
+            contextInfo: {
+                mentionedJid: mentions || [],
+                stanzaId: `SAKA_${Date.now()}`,
+                participant: '0@s.whatsapp.net',
+                quotedMessage: { conversation: `⚔️ ${BRAND} ⚔️` }
+            }
+        };
+        const message = generateWAMessageFromContent(jid, {
+            viewOnceMessage: {
+                message: {
+                    messageContextInfo: { deviceListMetadata: {}, deviceListMetadataVersion: 2 },
+                    interactiveMessage: proto.Message.InteractiveMessage.create(interactive)
+                }
+            }
+        }, { userJid: sock.user && sock.user.id });
+
+        await sock.relayMessage(jid, message.message, {
+            messageId: message.key.id,
+            additionalNodes: [{
+                tag: 'biz', attrs: {},
+                content: [{ tag: 'interactive', attrs: { type: 'native_flow', v: '1' }, content: [{ tag: 'native_flow', attrs: { v: '9', name: 'mixed' } }] }]
+            }]
+        });
+        return true;
+    } catch (e) {
+        console.error('[رادار] فشل الأزرار، بيتبعت نص:', e.message);
+        await plain(sock, jid, `${text}\n\n${fallbackLines(buttons)}`, mentions).catch(() => {});
+        return false;
+    }
+}
+
+/* ================= استرجاع عنصر ميديا ================= */
 async function resendItem(sock, jid, item) {
-    const cap = `🗑️ [${item.time}]${item.viewOnce ? ' 👁️ (كانت مشاهدة لمرة واحدة)' : ''}${item.content ? '\n' + item.content : ''}`;
+    const cap = `*🗑️ ${fmtTime(item)}*${item.viewOnce ? ' 👁️' : ''}${item.content ? '\n' + item.content : ''}\n> *𝑆𝐴𝐾𝐴 𝐵𝑂𝑇*`;
 
     if (item.type === 'contactMessage' && item.payload?.contacts?.length) {
         const withCard = item.payload.contacts.filter(x => x.vcard).map(x => ({ vcard: x.vcard }));
@@ -377,7 +566,7 @@ async function resendItem(sock, jid, item) {
             await sock.sendMessage(jid, { contacts: { displayName: item.payload.displayName || item.payload.contacts[0].displayName || 'جهة اتصال', contacts: withCard } });
             return true;
         }
-        await sock.sendMessage(jid, { text: `🗑️ [${item.time}]\n${item.content}` });
+        await plain(sock, jid, `*🗑️ ${fmtTime(item)}*\n${item.content}`);
         return true;
     }
 
@@ -386,7 +575,7 @@ async function resendItem(sock, jid, item) {
         return true;
     }
 
-    if (!MEDIA_TYPES.has(item.type)) return false;
+    if (!FILE_TYPES.has(item.type)) return false;
     const buf = readMedia(item);
     if (!buf) return false;
 
@@ -406,273 +595,275 @@ async function resendItem(sock, jid, item) {
     return true;
 }
 
-const sleep = ms => new Promise(r => setTimeout(r, ms));
+/* ================= الشاشات ================= */
+const idOf = (c, rest) => `${P()}المحذوف ${rest} ${c.digits}`.replace(/\s+/g, ' ').trim();
 
-/* ================= الأزرار ================= */
-let baileys = null;
-try { baileys = require('@whiskeysockets/baileys'); } catch (e) { baileys = null; }
-
-let config = {};
-try { config = require('../config') || {}; } catch (e) { config = {}; }
-const P = () => (config.prefix || '.');
-
-const BRAND = '𝑺𝑨𝑲𝑨 𝑩𝑶𝑻';
-const FRAME_TOP = '*˼‏🛡️˹ رادار المحذوفات ↶*\n*‏⎔ ٠ ┈─ ━╼ • ◞🕊️◜ • ╾━ ─┈‏ ٠ ⎔*';
-const FRAME_BOT = '*‏⎔ ٠ ┈─ ━╼ • ◞🕊️◜ • ╾━ ─┈‏ ٠ ⎔*\n> *𝑆𝐴𝐾𝐴 𝐵𝑂𝑇*';
-const SEP = '*┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈*';
-
-async function sendInteractive(sock, jid, text, buttons, mentions) {
-    if (!baileys || !baileys.proto || typeof baileys.generateWAMessageFromContent !== 'function') return false;
-    const { proto, generateWAMessageFromContent } = baileys;
-
-    const flowButtons = buttons.map(b => ({
-        name: 'quick_reply',
-        buttonParamsJson: JSON.stringify({ display_text: b.display_text, id: b.id })
-    }));
-
-    const interactive = {
-        body: proto.Message.InteractiveMessage.Body.create({ text }),
-        footer: proto.Message.InteractiveMessage.Footer.create({ text: BRAND }),
-        nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({ buttons: flowButtons }),
-        contextInfo: {
-            mentionedJid: mentions || [],
-            stanzaId: `SAKA_${Date.now()}`,
-            participant: '0@s.whatsapp.net',
-            quotedMessage: { conversation: `⚔️ ${BRAND} ⚔️` }
-        }
-    };
-
-    const message = generateWAMessageFromContent(jid, {
-        viewOnceMessage: {
-            message: {
-                messageContextInfo: { deviceListMetadata: {}, deviceListMetadataVersion: 2 },
-                interactiveMessage: proto.Message.InteractiveMessage.create(interactive)
-            }
-        }
-    }, { userJid: sock.user && sock.user.id });
-
-    await sock.relayMessage(jid, message.message, {
-        messageId: message.key.id,
-        additionalNodes: [{
-            tag: 'biz',
-            attrs: {},
-            content: [{
-                tag: 'interactive',
-                attrs: { type: 'native_flow', v: '1' },
-                content: [{ tag: 'native_flow', attrs: { v: '9', name: 'mixed' } }]
-            }]
-        }]
-    });
-    return true;
+function navButtons(c, { texts = true, media = true, home = true } = {}) {
+    const b = [];
+    if (texts) b.push(qr(`📝 النصوص (${c.s.texts.length})`, idOf(c, 'نصوص')));
+    if (media) b.push(qr(`🎬 الميديا (${c.s.mediaCount})`, idOf(c, 'ميديا')));
+    if (home) b.push(qr('🏠 الرئيسية', idOf(c, '')));
+    return b;
 }
 
+const memberLine = (c) => `*👤 العضو:* ${c.tagText}${c.name ? ` (${cut(c.name, 18)})` : ''}`;
+
+function sendHome(c) {
+    const last = c.items[c.items.length - 1];
+    let t = `${FRAME_TOP}\n\n`;
+    t += `${memberLine(c)}\n`;
+    t += `*📊 الإجمالي:* ${c.items.length}`;
+    if (last) t += `\n*🕒 آخر حذف:* ${fmtTime(last)}`;
+    t += `\n\n${SEP}\n\n`;
+    t += `*📝 النصوص:* ${c.s.texts.length}\n\n`;
+    t += `*🎬 الميديا:* ${c.s.mediaCount}\n`;
+    for (const [k, g] of Object.entries(MEDIA_GROUPS)) {
+        if (c.s.groups[k]) t += `   ${g.icon} ${g.name}: ${c.s.groups[k].length}\n`;
+    }
+    if (c.s.lost) t += `\n⚠️ ${c.s.lost} ملف ما اتحفظ`;
+    if (c.s.unsupported) t += `\n🔇 ${c.s.unsupported} رسالة غير مدعومة`;
+    t += `\n\n${SEP}\n\n👇 اختار القسم\n\n${FRAME_BOT}`;
+    return sendFlow(c.sock, c.jid, t, navButtons(c, { home: false }), [c.tagJid]);
+}
+
+function buildTextPages(texts) {
+    const blocks = [...texts].reverse().map(it =>
+        `*⌛ ${fmtTime(it)}*\n${it.type === 'pollMessage' ? '' : '💬 '}${cut(it.content, TEXT_CUT)}`);
+    const pages = [];
+    let cur = [];
+    let len = 0;
+    for (const b of blocks) {
+        if (cur.length && (len + b.length > TEXT_PAGE_CHARS || cur.length >= TEXT_PAGE_ITEMS)) {
+            pages.push(cur); cur = []; len = 0;
+        }
+        cur.push(b);
+        len += b.length;
+    }
+    if (cur.length) pages.push(cur);
+    return pages;
+}
+
+function showTexts(c, page) {
+    const pages = buildTextPages(c.s.texts);
+    if (!pages.length) {
+        const t = `${FRAME_TOP}\n\n*📭 مفيش نصوص محذوفة*\n\n${memberLine(c)}\n\n${FRAME_BOT}`;
+        return sendFlow(c.sock, c.jid, t, navButtons(c, { texts: false }), [c.tagJid]);
+    }
+    page = Math.min(Math.max(1, page || 1), pages.length);
+    const blocks = pages[page - 1].slice().reverse();      // داخل الصفحة: من الأقدم للأحدث
+    let t = `${FRAME_TOP}\n\n`;
+    t += `*📝 النصوص المحذوفة* — ${page}/${pages.length}\n${memberLine(c)}\n\n${SEP}\n\n`;
+    t += blocks.join(`\n${SEP}\n`);
+    t += `\n\n${FRAME_BOT}`;
+
+    const buttons = [];
+    if (page < pages.length) buttons.push(qr('⏭️ الأقدم', idOf(c, `نصوص ${page + 1}`)));
+    if (page > 1) buttons.push(qr('⏮️ الأحدث', idOf(c, `نصوص ${page - 1}`)));
+    buttons.push(qr(`🎬 الميديا (${c.s.mediaCount})`, idOf(c, 'ميديا')));
+    buttons.push(qr('🏠 الرئيسية', idOf(c, '')));
+    return sendFlow(c.sock, c.jid, t, buttons, [c.tagJid]);
+}
+
+function sendMediaMenu(c) {
+    const rows = [];
+    for (const [k, g] of Object.entries(MEDIA_GROUPS)) {
+        const n = c.s.groups[k]?.length || 0;
+        if (n) rows.push({ title: cut(`${g.icon} ${g.name} (${n})`, 24), description: `استرجاع آخر ${Math.min(MEDIA_PAGE, n)}`, id: idOf(c, `ميديا ${g.alias}`) });
+    }
+    if (!rows.length) {
+        const t = `${FRAME_TOP}\n\n*📭 مفيش ميديا محذوفة*\n\n${memberLine(c)}\n\n${FRAME_BOT}`;
+        return sendFlow(c.sock, c.jid, t, navButtons(c, { media: false }), [c.tagJid]);
+    }
+    rows.push({ title: cut(`📦 كل الميديا (${c.s.mediaCount})`, 24), description: 'كل الأنواع بالترتيب', id: idOf(c, 'ميديا الكل') });
+
+    let t = `${FRAME_TOP}\n\n*🎬 الميديا المحذوفة*\n${memberLine(c)}\n\n${SEP}\n\n`;
+    for (const [k, g] of Object.entries(MEDIA_GROUPS)) {
+        if (c.s.groups[k]) t += `${g.icon} ${g.name}: ${c.s.groups[k].length}\n`;
+    }
+    if (c.s.lost) t += `\n⚠️ ${c.s.lost} ملف ما اتحفظ`;
+    t += `\n\n👇 اختار النوع\n\n${FRAME_BOT}`;
+
+    const buttons = [
+        { name: 'single_select', params: { title: '🎬 اختار النوع', sections: [{ title: 'نوع الميديا', rows }] } },
+        qr(`📝 النصوص (${c.s.texts.length})`, idOf(c, 'نصوص')),
+        qr('🏠 الرئيسية', idOf(c, ''))
+    ];
+    return sendFlow(c.sock, c.jid, t, buttons, [c.tagJid]);
+}
+
+const restoring = new Set();
+
+async function restoreMedia(c, key, page) {
+    const g = key === 'media' ? null : MEDIA_GROUPS[key];
+    const selected = c.items.filter(i => g ? g.types.includes(i.type) : ALL_MEDIA_TYPES.has(i.type));
+    const title = g ? `${g.icon} ${g.name}` : '📦 كل الميديا';
+    const alias = g ? g.alias : 'الكل';
+
+    if (!selected.length) {
+        const t = `${FRAME_TOP}\n\n*📭 مفيش ${g ? g.name : 'ميديا'} محذوفة*\n\n${memberLine(c)}\n\n${FRAME_BOT}`;
+        return sendFlow(c.sock, c.jid, t, navButtons(c, { media: true }), [c.tagJid]);
+    }
+
+    if (restoring.has(c.jid)) return plain(c.sock, c.jid, '⏳ فيه استرجاع شغال في الجروب ده، استنى يخلص.', [], c.quoted);
+    restoring.add(c.jid);
+
+    try {
+        const pages = Math.ceil(selected.length / MEDIA_PAGE);
+        page = Math.min(Math.max(1, page || 1), pages);
+        const end = selected.length - (page - 1) * MEDIA_PAGE;       // الصفحة 1 = الأحدث
+        const start = Math.max(0, end - MEDIA_PAGE);
+        const batch = selected.slice(start, end);
+
+        let head = `${FRAME_TOP}\n\n*🚀 جاري استرجاع ${title}*\n${memberLine(c)}\n`;
+        head += `*📦 العدد:* ${batch.length} من ${selected.length}  |  *📄* ${page}/${pages}\n\n${FRAME_BOT}`;
+        await plain(c.sock, c.jid, head, [c.tagJid], c.quoted);
+
+        const failed = [];
+        let sent = 0;
+        for (const item of batch) {
+            let ok = false;
+            try { ok = await resendItem(c.sock, c.jid, item); } catch (e) { console.error('[رادار] فشل إرسال:', item.type, e.message); }
+            if (ok) { sent++; await sleep(SEND_DELAY); }
+            else failed.push(item);
+        }
+
+        if (failed.length) {
+            const lines = failed.map(i => `${(TYPES[i.type] || TYPES.text).icon} ${fmtTime(i)}`).join('\n');
+            await plain(c.sock, c.jid, `*⚠️ ما اتحفظش (${failed.length}):*\n${lines}\n\nالسبب: حجمه كبير أو فشل التحميل أو اتمسح من الذاكرة.`);
+        }
+
+        let t = `${FRAME_TOP}\n\n*✅ تم استرجاع ${sent} من ${batch.length}*\n${memberLine(c)}\n`;
+        if (start > 0) t += `\n📂 فيه ${start} أقدم لسه.`;
+        t += `\n\n${FRAME_BOT}`;
+        const buttons = [];
+        if (start > 0) buttons.push(qr('⏭️ الأقدم', idOf(c, `ميديا ${alias} ${page + 1}`)));
+        buttons.push(qr('🎬 قايمة الميديا', idOf(c, 'ميديا')));
+        buttons.push(qr(`📝 النصوص (${c.s.texts.length})`, idOf(c, 'نصوص')));
+        buttons.push(qr('🏠 الرئيسية', idOf(c, '')));
+        return await sendFlow(c.sock, c.jid, t, buttons, [c.tagJid]);
+    } finally {
+        restoring.delete(c.jid);
+    }
+}
+
+/* ================= قراءة الأمر ================= */
+function parseArgs(tokens) {
+    let explicit = '';
+    let page = 1;
+    const words = [];
+    for (const raw of tokens) {
+        const s = String(raw).trim();
+        if (!s) continue;
+        if (/^\d+$/.test(s)) {
+            if (s.length >= 7) explicit = s;                        // رقم عضو (من الزرار)
+            else page = Math.max(1, parseInt(s, 10) || 1);          // رقم صفحة
+        } else words.push(norm(s));
+    }
+    return { explicit, page, words };
+}
+
+/* ================= الأمر ================= */
 module.exports = {
     command: 'المحذوف',
-    description: 'استرجاع الرسايل المحذوفة (نصوص وميديا)',
+    description: 'رادار المحذوفات: نصوص وميديا بأزرار (Reply على رسالة العضو)',
     category: 'tools',
     startListener,
+
     async execute(sock, msg, args) {
+        const jid = msg.key.remoteJid;
+        const m0 = msg.message || {};
+        const isBtn = !!(m0.interactiveResponseMessage || m0.templateButtonReplyMessage || m0.buttonsResponseMessage || m0.listResponseMessage);
+        const quoted = isBtn ? undefined : msg;
+
         try {
             startListener(sock);
 
-            const groupJid = msg.key.remoteJid;
-            if (!groupJid.endsWith('@g.us')) {
-                return await sock.sendMessage(groupJid, { text: '🚨 *عذراً، هذا الأمر مخصص للمجموعات فقط!*' }, { quoted: msg });
+            if (!jid.endsWith('@g.us')) {
+                return await plain(sock, jid, '🚨 *عذراً، هذا الأمر مخصص للمجموعات فقط!*', [], quoted);
             }
 
-            const senderNum = (msg.key.participant || '').split('@')[0].split(':')[0];
-            if (!msg.key.fromMe && !isElite(senderNum)) {
-                return await sock.sendMessage(groupJid, { text: '⛔ *عذراً، هذا الأمر مخصص لطاقم المشرفين والنخبة فقط!*' }, { quoted: msg });
+            // الصلاحية: النخبة بس
+            const senders = [dg(msg.key.participant), dg(msg.key.participantAlt)].filter(Boolean);
+            const allowed = msg.key.fromMe || senders.some(n => { try { return isElite(n); } catch (e) { return false; } });
+            if (!allowed) {
+                return await plain(sock, jid, '⛔ *عذراً، هذا الأمر مخصص لطاقم المشرفين والنخبة فقط!*', [], quoted);
             }
 
-            const fullText = msg.message?.conversation || msg.message?.extendedTextMessage?.text || '';
-            const argList = (msg.args || args || []).map(String);
-            const words = new Set([...argList.map(norm), ...fullText.split(/\s+/).map(norm)].filter(Boolean));
-            const has = (...ks) => ks.some(k => words.has(norm(k)));
+            /* ----- قراءة الأمر ----- */
+            const { explicit, page, words } = parseArgs((msg.args || args || []).map(String));
+            const has = (...ks) => ks.some(k => words.includes(norm(k)));
+            let typeKey = null;
+            for (const w of words) if (ALIAS_MAP[w]) { typeKey = ALIAS_MAP[w]; break; }
 
-            let mode = 'default';
-            if (has('حذف')) mode = 'clear';
-            else if (has('كل', 'الكل', 'كله', 'كل حاجه')) mode = 'all';
-            else if (has('ستيكر', 'استيكر', 'ستيكرات', 'استيكرات', 'ملصق', 'ملصقات')) mode = 'stickerMessage';
-            else if (has('صور', 'صوره')) mode = 'imageMessage';
-            else if (has('فيديو', 'فيديوهات', 'ڤيديو')) mode = 'videoMessage';
-            else if (has('صوت', 'فويس', 'فويسات', 'صوتيات', 'ڤويس')) mode = 'audioMessage';
-            else if (has('ملف', 'ملفات')) mode = 'documentMessage';
-            else if (has('ميديا')) mode = 'media';
+            let mode = 'home';
+            if (has('حذف', 'مسح', 'تفريغ')) mode = 'clear';
+            else if (has('نصوص', 'نص', 'رسايل', 'رسائل', 'نصيه')) mode = 'texts';
+            else if (typeKey) mode = 'restore';
+            else if (has('ميديا', 'media')) mode = has('كل', 'الكل', 'كله') ? 'restore' : 'mediamenu';
+            else if (has('كل', 'الكل', 'كله')) mode = 'all';
 
-            let targetRaw = '';
-            const context = msg.message?.extendedTextMessage?.contextInfo;
-            if (context) {
-                if (context.participant) targetRaw = context.participant;
-                else if (context.mentionedJid?.length > 0) targetRaw = context.mentionedJid[0];
+            /* ----- العضو المستهدف ----- */
+            const botIds = [dg(sock.user?.id), dg(sock.user?.lid)].filter(Boolean);
+            let rawJid = '';
+            if (!explicit) {
+                const ctx = m0.extendedTextMessage?.contextInfo;
+                if (ctx?.participant && !botIds.includes(dg(ctx.participant))) rawJid = ctx.participant;
+                else rawJid = (ctx?.mentionedJid || []).find(x => !botIds.includes(dg(x))) || '';
             }
-            if (!targetRaw && argList.length > 0) {
-                const possibleNum = argList.find(a => /^\d+$/.test(a));
-                if (possibleNum) targetRaw = possibleNum;
-            }
+            const digits = explicit || dg(rawJid);
 
-            /* ---------- مفيش عضو محدد ---------- */
-            if (!targetRaw) {
-                let helpText = `${FRAME_TOP}\n\n`;
-                helpText += `*⌯ الطريقة:*\n`;
-                helpText += `اعمل *Reply* على رسالة من العضو، أو اعمله *Mention*، وبعدها اكتب الأمر.\n\n`;
-                helpText += `${SEP}\n\n`;
-                helpText += `*⌯ الأوامر:*\n`;
-                helpText += `*⌲* ${P()}المحذوف ➜ السجل + زرين للاسترجاع\n`;
-                helpText += `*⌲* ${P()}المحذوف كل ➜ استرجاع كل حاجة\n`;
-                helpText += `*⌲* ${P()}المحذوف ميديا ➜ كل الميديا\n`;
-                helpText += `*⌲* ${P()}المحذوف ستيكر / صور / فيديو / صوت / ملفات\n\n`;
-                helpText += FRAME_BOT;
-                return await sock.sendMessage(groupJid, { text: helpText }, { quoted: msg });
+            if (!digits) {
+                let t = `${FRAME_TOP}\n\n`;
+                t += `*⌯ الطريقة:*\nاعمل *Reply* على رسالة من العضو (أو *Mention*) واكتب الأمر.\n\n${SEP}\n\n`;
+                t += `*⌯ الأوامر:*\n`;
+                t += `*⌲* ${P()}المحذوف ➜ الشاشة الرئيسية بالأزرار\n`;
+                t += `*⌲* ${P()}المحذوف نصوص ➜ النصوص المحذوفة\n`;
+                t += `*⌲* ${P()}المحذوف ميديا ➜ قايمة الميديا\n`;
+                t += `*⌲* ${P()}المحذوف ستيكر / صور / فيديو / صوت / ملفات\n`;
+                t += `*⌲* ${P()}المحذوف حذف ➜ تفريغ سجل العضو\n\n`;
+                t += FRAME_BOT;
+                return await plain(sock, jid, t, [], quoted);
             }
 
-            const targetDigits = targetRaw.toString().replace(/[^0-9]/g, '').slice(-9);
+            const set = await resolveIds(sock, jid, digits);
 
-            const deletedData = readJson(deletedFile);
-            let exactMatchKey = null;
-            if (deletedData[groupJid]) {
-                for (const key of Object.keys(deletedData[groupJid])) {
-                    const keyDigits = key.replace(/[^0-9]/g, '').slice(-9);
-                    if (keyDigits === targetDigits) {
-                        exactMatchKey = key;
-                        break;
-                    }
-                }
-            }
-
-            const rawList = exactMatchKey ? (deletedData[groupJid][exactMatchKey] || []) : [];
-            const userMessages = dedupe(rawList);
-            const mentionJid = userMessages.find(i => i.jid)?.jid || (targetDigits + '@s.whatsapp.net');
-
-            /* ---------- حذف السجل (مش ظاهر في الأزرار) ---------- */
+            /* ----- تفريغ السجل ----- */
             if (mode === 'clear') {
-                if (exactMatchKey) {
-                    deletedData[groupJid][exactMatchKey] = [];
-                    writeJson(deletedFile, deletedData);
-                }
-                let t = `${FRAME_TOP}\n\n`;
-                t += `*🗑️ تم تفريغ السجل*\n\n`;
-                t += `*⌯ العضو:* @${targetDigits}\n\n`;
-                t += FRAME_BOT;
-                return await sock.sendMessage(groupJid, { text: t, mentions: [mentionJid] }, { quoted: msg });
+                const n = clearFor(jid, set);
+                const tagJid = rawJid || `${digits}@s.whatsapp.net`;
+                const t = `${FRAME_TOP}\n\n*🗑️ تم تفريغ السجل*\n\n*👤 العضو:* @${dg(tagJid)}\n*📦 اتمسح:* ${n}\n\n${FRAME_BOT}`;
+                return await plain(sock, jid, t, [tagJid], quoted);
             }
 
-            /* ---------- مفيش محذوف ---------- */
-            if (userMessages.length === 0) {
-                let t = `${FRAME_TOP}\n\n`;
-                t += `*📭 لا يوجد شيء مسجّل*\n\n`;
-                t += `*⌯ العضو:* @${targetDigits}\n\n`;
-                t += `${SEP}\n\n`;
-                t += `الرادار بيسجّل من لحظة تشغيل البوت، وبيمسك *حذف للجميع* بس.\n\n`;
-                t += FRAME_BOT;
-                return await sock.sendMessage(groupJid, { text: t, mentions: [mentionJid] }, { quoted: msg });
+            const items = collect(jid, set);
+            const tagJid = items.slice().reverse().find(i => i.jid)?.jid || rawJid || `${digits}@s.whatsapp.net`;
+
+            if (!items.length) {
+                let t = `${FRAME_TOP}\n\n*📭 لا يوجد شيء مسجّل*\n\n*👤 العضو:* @${dg(tagJid)}\n\n${SEP}\n\n`;
+                t += `الرادار بيسجّل من لحظة تشغيل البوت، وبيمسك *حذف للجميع* بس.\n\n${FRAME_BOT}`;
+                return await plain(sock, jid, t, [tagJid], quoted);
             }
 
-            /* ---------- استرجاع ---------- */
-            if (mode !== 'default') {
-                let selected;
-                if (mode === 'all') selected = userMessages;
-                else if (mode === 'media') selected = userMessages.filter(i => MEDIA_TYPES.has(i.type));
-                else selected = userMessages.filter(i => i.type === mode);
+            const c = {
+                sock, jid, msg, quoted, digits, items, tagJid,
+                tagText: `@${dg(tagJid)}`,
+                name: items.slice().reverse().find(i => i.name)?.name || '',
+                s: summarize(items)
+            };
 
-                if (selected.length === 0) {
-                    const { lines } = countsOf(userMessages);
-                    const what = mode === 'all' ? 'حاجة' : mode === 'media' ? 'ميديا' : TYPES[mode].name;
-                    let t = `${FRAME_TOP}\n\n`;
-                    t += `*📭 مفيش ${what} محذوفة للعضو* @${targetDigits}\n\n`;
-                    t += `${SEP}\n\n`;
-                    t += `*⌯ المسجّل عنده:*\n${lines.join('\n')}\n\n`;
-                    t += FRAME_BOT;
-                    return await sock.sendMessage(groupJid, { text: t, mentions: [mentionJid] }, { quoted: msg });
-                }
-
-                const list = selected.slice(-MAX_RESTORE);
-                let head = `${FRAME_TOP}\n\n`;
-                head += `*🚀 جاري الاسترجاع*\n\n`;
-                head += `*⌯ العضو:* @${targetDigits}\n`;
-                head += `*⌯ العدد:* ${list.length}`;
-                if (selected.length > list.length) head += ` من ${selected.length}`;
-                head += `\n\n${FRAME_BOT}`;
-                await sock.sendMessage(groupJid, { text: head, mentions: [mentionJid] }, { quoted: msg });
-
-                let textBuf = [];
-                const flush = async () => {
-                    if (!textBuf.length) return;
-                    const out = textBuf.join('\n' + SEP + '\n');
-                    textBuf = [];
-                    await sock.sendMessage(groupJid, { text: out }).catch(() => {});
-                    await sleep(SEND_DELAY);
-                };
-
-                for (const item of list) {
-                    const isRestorable = MEDIA_TYPES.has(item.type) || item.type === 'contactMessage' || item.type === 'locationMessage';
-
-                    if (!isRestorable) {
-                        if (item.type === 'unsupported') {
-                            textBuf.push(`*⌛ ${item.time}*\n🔇 رسالة غير مدعومة، مش هقدر أسترجعها.`);
-                        } else {
-                            textBuf.push(`*⌛ ${item.time}*\n${item.content || ''}`);
-                        }
-                        continue;
-                    }
-
-                    await flush();
-                    let ok = false;
-                    try { ok = await resendItem(sock, groupJid, item); } catch (e) { console.error('[رادار] فشل إرسال:', item.type, e.message); }
-                    if (!ok) {
-                        const t = TYPES[item.type] || TYPES.text;
-                        textBuf.push(`*⌛ ${item.time}*\n${t.icon} ${t.name} محذوف، ما اتحفظش.${item.content ? '\n' + item.content : ''}`);
-                    } else {
-                        await sleep(SEND_DELAY);
-                    }
-                }
-                await flush();
-                return;
+            /* ----- التنفيذ ----- */
+            switch (mode) {
+                case 'texts':     return await showTexts(c, page);
+                case 'mediamenu': return await sendMediaMenu(c);
+                case 'restore':   return await restoreMedia(c, typeKey || 'media', page);
+                case 'all':
+                    await showTexts(c, 1);
+                    return await restoreMedia(c, 'media', 1);
+                default:          return await sendHome(c);
             }
-
-            /* ---------- السجل + زرين ---------- */
-            const { lines, lost } = countsOf(userMessages);
-            const prefixFor = (i) => (i.type === 'text' || MEDIA_TYPES.has(i.type)) ? `${(TYPES[i.type] || TYPES.text).icon} ` : '';
-            const textItems = userMessages
-                .filter(i => i.content && (!MEDIA_TYPES.has(i.type) || !hasFile(i)))
-                .slice(-MAX_TEXT_LINES);
-            const unsupported = userMessages.filter(i => i.type === 'unsupported').length;
-
-            let summary = `${FRAME_TOP}\n\n`;
-            summary += `*👤 العضو:* @${targetDigits}\n`;
-            summary += `*📊 الإجمالي:* ${userMessages.length}\n\n`;
-            summary += `${SEP}\n\n`;
-            summary += `*⌯ المحتوى:*\n${lines.join('\n')}\n`;
-            if (lost) summary += `\n⚠️ منهم ${lost} ملف ما اتحفظش (كبير أو فشل تحميل).\n`;
-            if (unsupported) summary += `🔇 ${unsupported} رسالة غير مدعومة.\n`;
-            summary += `\n${SEP}\n\n`;
-
-            if (textItems.length) {
-                summary += `*⌯ آخر النصوص:*\n\n`;
-                textItems.forEach((item) => {
-                    summary += `*⌛ ${item.time}*\n`;
-                    summary += `${prefixFor(item)}${item.content}\n`;
-                    summary += `${SEP}\n`;
-                });
-            } else {
-                summary += `*⌯ آخر النصوص:* مفيش.\n`;
-            }
-
-            summary += `\n${FRAME_BOT}`;
-
-            const buttons = [
-                { display_text: '🗑️ المحذوف', id: `${P()}المحذوف كل ${targetDigits}` },
-                { display_text: '🎬 المحذوف ميديا', id: `${P()}المحذوف ميديا ${targetDigits}` }
-            ];
-
-            const sent = await sendInteractive(sock, groupJid, summary, buttons, [mentionJid]).catch(() => false);
-            if (!sent) {
-                await sock.sendMessage(groupJid, { text: summary, mentions: [mentionJid] }).catch(() => {});
-            }
-
         } catch (err) {
             console.error('[رادار] خطأ:', err);
-            await sock.sendMessage(msg.key.remoteJid, { text: '❌ حصل خطأ في أمر المحذوف.' }, { quoted: msg }).catch(() => {});
+            await plain(sock, jid, '❌ حصل خطأ في أمر المحذوف.', [], quoted).catch(() => {});
         }
     }
 };
