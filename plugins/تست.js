@@ -18,6 +18,17 @@ function findImage() {
     return null;
 }
 
+// الفيديو الدائري: حطه في فولدر البوت (جنب index.js) بأي اسم من دول
+const VIDEO_NAMES = ['sakamoto-test.mp4', 'test.mp4'];
+
+function findVideo() {
+    for (const name of VIDEO_NAMES) {
+        const p = path.join(__dirname, '..', name);
+        if (fs.existsSync(p)) return p;
+    }
+    return null;
+}
+
 // النص الطويل (غيّر فيه براحتك)
 const BODY =
 `⛩️═══════════════════════⛩️
@@ -68,6 +79,7 @@ module.exports = {
         };
 
         const imagePath = findImage();
+        const videoPath = findVideo();
 
         try {
             // رأس الرسالة: الصورة (لو موجودة)
@@ -127,6 +139,19 @@ module.exports = {
                 await sock.sendMessage(jid, { text }, { quoted: msg });
             } catch (e2) {
                 await sock.sendMessage(jid, { text: '❌ حدث خطأ أثناء تنفيذ الأمر.' }, { quoted: msg });
+            }
+        }
+
+        // الفيديو الدائري بيتبعت بعد الأمر، لو موجود
+        if (videoPath) {
+            try {
+                await sock.sendMessage(jid, {
+                    video: fs.readFileSync(videoPath),
+                    mimetype: 'video/mp4',
+                    ptv: true
+                }, { quoted: msg });
+            } catch (e) {
+                console.error('❌ فيديو التست:', e.message);
             }
         }
     }

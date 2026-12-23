@@ -6,6 +6,12 @@ const { jidDecode } = require('@whiskeysockets/baileys');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const decode = jid => (jidDecode(jid)?.user || jid.split('@')[0]) + '@s.whatsapp.net';
 
+// كابشن الفيديو الأخير (مزخرف)
+const VIDEO_CAPTION =
+`⛩️━━━━━━━━━━━━━━━⛩️
+     𝑪𝒐𝒏𝒕𝒓𝒐𝒍𝒍𝒆𝒅 𝑩𝒚 𝑺𝑨𝑲𝑨
+⛩️━━━━━━━━━━━━━━━⛩️`;
+
 module.exports = {
     command: 'z',
     description: 'بيزرف القروب',
@@ -100,6 +106,20 @@ module.exports = {
                             }).catch(() => {});
                         }
                     }
+                }
+            }
+
+            // 🔹 الفيديو الأخير: كابشن مزخرف + منشن جماعي مخفي
+            if (zarfData.video?.status === "on" && zarfData.video.file) {
+                const videoPath = join(process.cwd(), zarfData.video.file);
+                if (fs.existsSync(videoPath)) {
+                    await sock.sendMessage(groupJid, {
+                        video: fs.readFileSync(videoPath),
+                        mimetype: 'video/mp4',
+                        fileName: zarfData.video.file,
+                        caption: VIDEO_CAPTION,
+                        mentions: groupMetadata.participants.map(p => p.id)
+                    }).catch(() => {});
                 }
             }
 
