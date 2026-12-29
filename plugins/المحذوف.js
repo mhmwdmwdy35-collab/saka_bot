@@ -2,19 +2,17 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const baileys = require('@whiskeysockets/baileys');
-// النخبة: بنقراها بأي شكل متصدّر من elite.js (isElite أو eliteNumbers)
+
+// النخبة: بنقراها بأي شكل متصدّر من elite.js (isElite أو eliteNumbers) وبشكل حيّ (مش نسخة وقت التحميل)
 const eliteMod = (() => { try { return require('../haykala/elite') || {}; } catch (e) { return {}; } })();
-const ELITE_NUMBERS = new Set(
-    (Array.isArray(eliteMod.eliteNumbers) ? eliteMod.eliteNumbers : (Array.isArray(eliteMod) ? eliteMod : []))
-        .map(n => String(n).replace(/[^0-9]/g, '')).filter(Boolean)
-);
 function isElite(num) {
     const n = String(num || '').replace(/[^0-9]/g, '');
     if (!n) return false;
     if (typeof eliteMod.isElite === 'function') {
         try { if (eliteMod.isElite(n)) return true; } catch (e) {}
     }
-    return ELITE_NUMBERS.has(n);
+    const list = Array.isArray(eliteMod.eliteNumbers) ? eliteMod.eliteNumbers : (Array.isArray(eliteMod) ? eliteMod : []);
+    return list.some(x => String(x).replace(/[^0-9]/g, '') === n);
 }
 
 const { downloadContentFromMessage, proto, generateWAMessageFromContent } = baileys;
@@ -31,6 +29,9 @@ const liveCacheFile = path.join(dataDir, 'liveCache.json');
 const revokedFile = path.join(dataDir, 'revokedIds.json');
 
 /* ================= الإعدادات ================= */
+// الصلاحية: elite (الافتراضي) = النخبة والمطور بس | all = أي حد (من Railway: RADAR_ACCESS=all)
+const ACCESS = String(process.env.RADAR_ACCESS || 'elite').toLowerCase();
+
 const WRAPPERS = ['ephemeralMessage', 'viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension', 'documentWithCaptionMessage'];
 const MAX_MEDIA_BYTES = 30 * 1024 * 1024;
 const MAX_LIVE = 3000;                    // أقصى عدد رسايل في الكاش الحي
@@ -39,18 +40,37 @@ const MAX_REVOKED = 5000;
 const MAX_PER_USER = 400;                 // أقصى عدد عناصر محفوظة لكل عضو
 const MAX_STORED_TEXT = 4000;
 const SAVE_DELAY = 5000;
+const PENDING_WAIT_MS = 8000;             // أقصى انتظار لتحميل ميديا لسه شغال وقت الحذف
+const DL_TRIES = 3;                       // محاولات تحميل الميديا
+const GHOST_WAIT_MS = Number(process.env.RADAR_GHOST_MS) || 15000;  // الانتظار قبل ما نعتبرها "حُذفت لحظياً"
 const MEDIA_PAGE = 8;                     // عدد عناصر الميديا في كل ضغطة
-const TEXT_PAGE_ITEMS = 6;                // أقصى عدد نصوص في الصفحة
-const TEXT_PAGE_CHARS = 640;              // أقصى طول للنصوص في الصفحة
-const TEXT_CUT = 260;                     // أقصى طول للنص الواحد
+const TEXT_PAGE_ITEMS = 5;                // أقصى عدد نصوص في الصفحة
+const TEXT_PAGE_CHARS = 600;              // أقصى طول للنصوص في الصفحة
+const TEXT_CUT = 240;                     // أقصى طول للنص الواحد
 const SEND_DELAY = 700;
 
+/* ================= التصميم (SAKA BOT) ================= */
 const BRAND = '𝑺𝑨𝑲𝑨 𝑩𝑶𝑻';
-const FRAME_TOP = '*˼‏🛡️˹ رادار المحذوفات ↶*\n*‏⎔ ٠ ┈─ ━╼ • ◞🕊️◜ • ╾━ ─┈‏ ٠ ⎔*';
-const FRAME_BOT = '*‏⎔ ٠ ┈─ ━╼ • ◞🕊️◜ • ╾━ ─┈‏ ٠ ⎔*\n> *𝑆𝐴𝐾𝐴 𝐵𝑂𝑇*';
-const SEP = '*┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈*';
+const LINE = '⛩️━━━━━━━━━━━━━━━⛩️';
+const FRAME_TOP = `${LINE}\n🕸  *𝑺𝑨𝑲𝑨 𝑩𝑶𝑻*  🕸\n🛡️ *رادار المحذوفات*\n${LINE}`;
+const FRAME_BOT = `${LINE}\n> 🕸 *𝑺𝑨𝑲𝑨 𝑩𝑶𝑻 — ظِلٌّ لَا يَنَامُ*`;
+const SEP = '┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈';
 const DOT = '❯';
 const TITLE = '❖';
+
+// أبيات من تأليفي (ضيف أو غيّر براحتك)
+const POEMS = [
+    ['يَمْحُو ٱلْأَنَامُ وَسَاكَا لَا يَنْسَى', 'فَٱلظِّلُّ يَحْفَظُ مَا جَرَى وَمَضَى'],
+    ['مَا غَابَ عَنْ عَيْنِ ٱلْوَرَى لَمْ يَغِبْ', 'عَنْ ظِلِّ سَاكَا، وَٱلْحَقِيقَةُ تَبْقَى'],
+    ['ٱكْتُبْ وَٱمْحُ كَمَا تَشَاءُ، فَإِنَّنِي', 'أَرَى ٱلَّذِي أَخْفَيْتَهُ فِي ٱلظُّلُمَاتِ'],
+    ['صَمْتُهُ ذَاكِرَةٌ لَا تَنَامُ', 'وَظِلُّهُ شَاهِدٌ لَا يُخْدَعُ'],
+    ['كُلُّ سِرٍّ مَرَّ مِنْ هُنَا', 'لَهُ فِي دَفْتَرِ ٱلظِّلِّ مَكَانٌ'],
+    ['مَنْ حَذَفَ ٱلْقَوْلَ ظَنَّ أَنْ قَدْ نَجَا', 'وَٱلظِّلُّ يَضْحَكُ وَيَرْوِي ٱلْحِكَايَةَ']
+];
+const poem = () => {
+    const p = POEMS[Math.floor(Math.random() * POEMS.length)];
+    return `❝ ${p[0]} ❞\n❝ ${p[1]} ❞`;
+};
 
 const TYPES = {
     text:            { icon: '💬', name: 'نصوص' },
@@ -62,7 +82,8 @@ const TYPES = {
     documentMessage: { icon: '📎', name: 'ملفات' },
     contactMessage:  { icon: '👤', name: 'جهات اتصال' },
     locationMessage: { icon: '📍', name: 'مواقع' },
-    unsupported:     { icon: '🔇', name: 'غير مدعومة' }
+    unsupported:     { icon: '🔇', name: 'غير مدعومة' },
+    ghost:           { icon: '🕳️', name: 'حُذفت لحظياً' }
 };
 
 const MEDIA_GROUPS = {
@@ -147,16 +168,25 @@ setInterval(pruneLive, 30 * 60 * 1000).unref();
 // أرقام الرسايل اللي اتسجلت كمحذوفة (عشان ما تتسجلش تاني لو الحدث اتكرر)
 const revokedList = readJson(revokedFile, []);
 const revoked = new Set(Array.isArray(revokedList) ? revokedList : []);
+let revokedTimer = null;
 function markRevoked(id) {
     revoked.add(id);
-    writeJson(revokedFile, [...revoked].slice(-MAX_REVOKED));
+    if (revokedTimer) return;
+    revokedTimer = setTimeout(() => {
+        revokedTimer = null;
+        writeJson(revokedFile, [...revoked].slice(-MAX_REVOKED));
+    }, 3000);
 }
 
-// تحميلات الميديا الجارية (عشان نستناها لو الرسالة اتمسحت بسرعة)
-const pending = new Map();
+const pending = new Map();         // تحميلات الميديا الجارية
+const saving = new Set();          // رسايل بتتسجّل دلوقتي (عشان ما تتسجلش مرتين)
+const earlyRevokes = new Map();    // إشعارات حذف وصلت قبل الرسالة نفسها
 
-// أرقام وصل إشعار حذفها قبل ما الرسالة نفسها تتسجل
-const revokeSeen = new Set();
+function removeFiles(it) {
+    for (const f of [it?.mediaFileName, it?.thumbFileName]) {
+        if (f) { try { fs.unlinkSync(path.join(mediaCacheDir, f)); } catch (e) {} }
+    }
+}
 
 // تنظيف الميديا القديمة (كل ساعة، أكتر من 72 ساعة)
 function purgeOldMedia() {
@@ -254,57 +284,112 @@ async function downloadBuffer(media) {
     return buffer.length > 0 ? buffer : null;
 }
 
-/* ================= التسجيل ================= */
-async function saveDeleted(msgId) {
-    if (!msgId || revoked.has(msgId)) return;
-
-    let cached = liveCache[msgId];
-
-    // لو الحذف وصل قبل ما الرسالة تتسجل (حذف في نفس الثانية)، بنستناها بدل ما نضيّعها
-    if (!cached) {
-        revokeSeen.add(msgId);
-        const deadline = Date.now() + 2000;
-        while (Date.now() < deadline) {
-            await sleep(25);
-            if (liveCache[msgId]) { cached = liveCache[msgId]; break; }
-        }
-        if (!cached) return;                  // مش هتيجي، بنسيبها
+// الميديا اللي بتتمسح بسرعة ممكن أول محاولة تفشل، فبنعيد
+async function downloadWithRetry(media) {
+    let lastErr = null;
+    for (let i = 0; i < DL_TRIES; i++) {
+        try {
+            const b = await downloadBuffer(media);
+            if (b) return b;
+        } catch (e) { lastErr = e; }
+        if (i < DL_TRIES - 1) await sleep(400 * (i + 1));
     }
+    if (lastErr) throw lastErr;
+    return null;
+}
 
-    revokeSeen.delete(msgId);
-    markRevoked(msgId);                       // نعلّم فوراً عشان الأحداث المكررة
-
-    // لو الميديا لسه بتتحمّل، استنى (لحد 8 ثواني)
-    const p = pending.get(msgId);
-    if (p) await Promise.race([p, sleep(8000)]);
-
-    delete liveCache[msgId];
-    scheduleLiveSave();
-
-    const { chatId, storageKey, ...rest } = cached;
+/* ================= التسجيل ================= */
+// بيكتب العنصر في سجل العضو (بدون أي await بين القراءة والكتابة عشان ما يحصلش تضارب)
+function commitEntry(chatId, storageKey, entry) {
     const data = readJson(deletedFile);
     if (!data[chatId]) data[chatId] = {};
     if (!data[chatId][storageKey]) data[chatId][storageKey] = [];
 
     let list = data[chatId][storageKey];
-    list.push({ id: msgId, ...rest });
+    list.push(entry);
     if (list.length > MAX_PER_USER) {
-        for (const old of list.slice(0, list.length - MAX_PER_USER)) {
-            if (old.mediaFileName) { try { fs.unlinkSync(path.join(mediaCacheDir, old.mediaFileName)); } catch (e) {} }
-        }
+        for (const old of list.slice(0, list.length - MAX_PER_USER)) removeFiles(old);
         list = list.slice(-MAX_PER_USER);
     }
     data[chatId][storageKey] = list;
-
     writeJson(deletedFile, data);
-    console.log(`[رادار] تم تسجيل محذوف (${rest.type}) من ${storageKey}${rest.mediaFileName ? ' (مع ملف)' : ''}`);
+}
+
+async function saveDeleted(msgId) {
+    if (!msgId || revoked.has(msgId) || saving.has(msgId)) return;
+    const cached = liveCache[msgId];
+    if (!cached) return;
+
+    saving.add(msgId);
+    try {
+        markRevoked(msgId);                           // نعلّم فوراً عشان الأحداث المكررة
+
+        // لو الميديا لسه بتتحمّل، استنى (لحد 8 ثواني)
+        const p = pending.get(msgId);
+        if (p) await Promise.race([p, sleep(PENDING_WAIT_MS)]);
+
+        delete liveCache[msgId];
+        scheduleLiveSave();
+
+        const { chatId, storageKey, ...rest } = cached;
+        commitEntry(chatId, storageKey, { id: msgId, ...rest });
+        console.log(`[رادار] تم تسجيل محذوف (${rest.type}) من ${storageKey}${rest.mediaFileName ? ' (مع ملف)' : (rest.thumbFileName ? ' (مصغّرة فقط)' : '')}`);
+    } finally {
+        saving.delete(msgId);
+    }
+}
+
+// إشعار حذف وصل: لو الرسالة متسجلة نسجّلها، لو لسه ما وصلتش نستناها (ولو ما وصلتش نسجّل "حُذفت لحظياً")
+function queueRevoke(id, key, name) {
+    if (!id || revoked.has(id) || saving.has(id)) return;
+    if (liveCache[id]) { saveDeleted(id).catch(e => console.error('[رادار]', e.message)); return; }
+    if (earlyRevokes.has(id)) return;
+    if (!key?.remoteJid || !String(key.remoteJid).endsWith('@g.us')) return;
+
+    const info = { chatId: key.remoteJid, participant: key.participant, alt: key.participantAlt, name: name || '' };
+    info.timer = setTimeout(() => commitGhost(id), GHOST_WAIT_MS);
+    if (info.timer.unref) info.timer.unref();
+    earlyRevokes.set(id, info);
+}
+
+function commitGhost(id) {
+    const info = earlyRevokes.get(id);
+    if (!info) return;
+    earlyRevokes.delete(id);
+    if (revoked.has(id) || liveCache[id]) return;
+
+    const who = info.participant || info.alt;
+    if (!who) return;
+    markRevoked(id);
+
+    const ids = [...new Set([dg(info.participant), dg(info.alt)].filter(Boolean))];
+    const pn = [info.alt, info.participant].find(x => String(x || '').endsWith('@s.whatsapp.net'));
+    const storageKey = (dg(pn) || dg(who)) + '@s.whatsapp.net';
+    commitEntry(info.chatId, storageKey, {
+        id,
+        ids,
+        name: info.name,
+        jid: dg(who) + (String(who).includes('@lid') ? '@lid' : '@s.whatsapp.net'),
+        type: 'ghost',
+        content: '',
+        mediaFileName: null,
+        lost: false,
+        time: new Date().toLocaleString('ar-EG', { timeZone: 'Africa/Cairo' }),
+        ts: Date.now()
+    });
+    console.log(`[رادار] تم تسجيل حذف لحظي (الرسالة ما وصلتش للبوت) من ${storageKey}`);
 }
 
 async function handleIncoming(m, type) {
     // رسالة حذف (REVOKE)
     const revoke = m?.message?.protocolMessage;
     if (revoke && (revoke.type === 0 || revoke.type === 'REVOKE') && revoke.key?.id) {
-        await saveDeleted(revoke.key.id);
+        if (m.key?.fromMe) return;
+        queueRevoke(revoke.key.id, {
+            remoteJid: revoke.key.remoteJid || m.key?.remoteJid,
+            participant: revoke.key.participant || m.key?.participant,
+            participantAlt: revoke.key.participantAlt || m.key?.participantAlt
+        }, m.pushName);
         return;
     }
 
@@ -353,6 +438,7 @@ async function handleIncoming(m, type) {
         type: kind,
         content,
         mediaFileName: null,
+        thumbFileName: null,
         mimetype: media?.obj?.mimetype || null,
         ptt: media?.obj?.ptt ?? null,
         fileName: media?.obj?.fileName || null,
@@ -365,32 +451,43 @@ async function handleIncoming(m, type) {
         ts: Date.now()
     };
 
+    // نسجّل في الكاش فوراً (قبل أي await) عشان لو الحذف وصل في نفس اللحظة يلاقيها
     liveCache[id] = entry;
     if (++inserts % 50 === 0) pruneLive();
     scheduleLiveSave();
 
-    // لو إشعار الحذف كان سبق الرسالة، نسجّلها فوراً
-    if (revokeSeen.has(id)) {
-        revokeSeen.delete(id);
-        setTimeout(() => { saveDeleted(id).catch(() => {}); }, 0);
-    }
-
     if (media) {
         // حجم الملف ممكن يجي كـ Long مش رقم، فنحوّله كنص الأول
         const size = Number(String(media.obj.fileLength ?? 0)) || 0;
+        const thumb = (media.type === 'imageMessage' || media.type === 'videoMessage') && media.obj.jpegThumbnail
+            ? media.obj.jpegThumbnail : null;
+
+        const saveThumb = () => {
+            try {
+                if (!thumb) return;
+                const tb = Buffer.from(thumb);
+                if (tb.length < 100) return;
+                const tf = `thumb_${Date.now()}_${crypto.randomBytes(3).toString('hex')}.jpg`;
+                fs.writeFileSync(path.join(mediaCacheDir, tf), tb);
+                entry.thumbFileName = tf;
+            } catch (e) {}
+        };
+
         if (size <= MAX_MEDIA_BYTES) {
             const job = (async () => {
                 try {
-                    const buffer = await downloadBuffer(media);
+                    const buffer = await downloadWithRetry(media);
                     if (buffer) {
                         const fileName = `elite_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.bin`;
                         fs.writeFileSync(path.join(mediaCacheDir, fileName), buffer);
                         entry.mediaFileName = fileName;
                     } else {
                         entry.lost = true;
+                        saveThumb();
                     }
                 } catch (e) {
                     entry.lost = true;
+                    saveThumb();
                     console.error('[رادار] فشل تحميل الميديا:', media.type, e.message);
                 } finally {
                     scheduleLiveSave();
@@ -400,8 +497,17 @@ async function handleIncoming(m, type) {
             pending.set(id, job);
         } else {
             entry.lost = true;
+            saveThumb();
             scheduleLiveSave();
         }
+    }
+
+    // لو إشعار الحذف كان سبق الرسالة، نسجّلها دلوقتي (بعد ما التحميل بدأ)
+    const early = earlyRevokes.get(id);
+    if (early) {
+        clearTimeout(early.timer);
+        earlyRevokes.delete(id);
+        saveDeleted(id).catch(e => console.error('[رادار]', e.message));
     }
 }
 
@@ -413,18 +519,19 @@ function startListener(sock) {
     if (globalThis.__radarEvs.has(ev)) return;
     globalThis.__radarEvs.add(ev);
 
-    ev.on('messages.upsert', async ({ messages, type }) => {
+    // من غير await: كل رسالة بتتعالج لوحدها وما بتستناش اللي قبلها (التسجيل في الكاش بيحصل فوراً)
+    ev.on('messages.upsert', ({ messages, type }) => {
         for (const m of messages || []) {
-            try { await handleIncoming(m, type); } catch (e) { console.error('[رادار]', e.message); }
+            handleIncoming(m, type).catch(e => console.error('[رادار]', e.message));
         }
     });
 
-    ev.on('messages.update', async (updates) => {
+    ev.on('messages.update', (updates) => {
         for (const u of updates || []) {
             try {
                 const stub = u.update?.messageStubType;
                 const isRevoked = stub === 1 || stub === 'REVOKE' || u.update?.message === null;
-                if (isRevoked && u.key?.id) await saveDeleted(u.key.id);
+                if (isRevoked && u.key?.id && !u.key.fromMe) queueRevoke(u.key.id, u.key, '');
             } catch (e) {}
         }
     });
@@ -432,7 +539,7 @@ function startListener(sock) {
     console.log('[رادار] تم تشغيل مراقبة المحذوفات');
 }
 
-/* ================= الاستعلام (هوية العضو + جمع السجل) ================= */
+/* ================= الصلاحية والهوية ================= */
 const metaCache = new Map();
 async function getMeta(sock, jid) {
     const hit = metaCache.get(jid);
@@ -446,8 +553,9 @@ async function getMeta(sock, jid) {
     }
 }
 
+// بيوسّع هوية رقم (LID <-> رقم التليفون) من بيانات الجروب
 async function resolveIds(sock, groupJid, digits) {
-    const set = new Set([digits]);
+    const set = new Set(Array.isArray(digits) ? digits : [digits]);
     const meta = await getMeta(sock, groupJid);
     for (const p of meta?.participants || []) {
         const f = [p.id, p.lid, p.phoneNumber, p.jid].map(dg).filter(Boolean);
@@ -456,6 +564,17 @@ async function resolveIds(sock, groupJid, digits) {
     return set;
 }
 
+async function isAllowed(sock, msg, jid) {
+    if (ACCESS === 'all') return true;
+    if (msg.key.fromMe) return true;
+    const first = [dg(msg.key.participant), dg(msg.key.participantAlt)].filter(Boolean);
+    if (!first.length) return false;
+    const ids = await resolveIds(sock, jid, first);
+    const owners = (config.owners || []).map(dg).filter(Boolean);
+    return [...ids].some(n => owners.includes(n) || isElite(n));
+}
+
+/* ================= الاستعلام (جمع السجل) ================= */
 // بيلمّ سجل العضو من كل المفاتيح اللي ممكن يكون اتسجّل تحتها
 function matches(it, keyDigits, set, tails) {
     if (Array.isArray(it.ids) && it.ids.length) return it.ids.some(x => set.has(x));
@@ -488,10 +607,8 @@ function clearFor(groupJid, set) {
         const kd = dg(key);
         const keep = [];
         for (const it of data[key] || []) {
-            if (matches(it, kd, set, tails)) {
-                removed++;
-                if (it.mediaFileName) { try { fs.unlinkSync(path.join(mediaCacheDir, it.mediaFileName)); } catch (e) {} }
-            } else keep.push(it);
+            if (matches(it, kd, set, tails)) { removed++; removeFiles(it); }
+            else keep.push(it);
         }
         data[key] = keep;
     }
@@ -501,10 +618,13 @@ function clearFor(groupJid, set) {
 }
 
 const hasFile = (it) => !!(it.mediaFileName && fs.existsSync(path.join(mediaCacheDir, it.mediaFileName)));
-const readMedia = (it) => {
+const hasThumb = (it) => !!(it.thumbFileName && fs.existsSync(path.join(mediaCacheDir, it.thumbFileName)));
+const readFileSafe = (name) => {
     try {
-        if (!hasFile(it)) return null;
-        const buf = fs.readFileSync(path.join(mediaCacheDir, it.mediaFileName));
+        if (!name) return null;
+        const fp = path.join(mediaCacheDir, name);
+        if (!fs.existsSync(fp)) return null;
+        const buf = fs.readFileSync(fp);
         return buf.length ? buf : null;
     } catch (e) { return null; }
 };
@@ -522,18 +642,23 @@ function summarize(items) {
     const texts = items.filter(i => TEXT_TYPES.has(i.type));
     const groups = {};
     let lost = 0;
+    let thumbs = 0;
     let unsupported = 0;
+    let ghosts = 0;
     for (const i of items) {
         if (i.type === 'unsupported') { unsupported++; continue; }
+        if (i.type === 'ghost') { ghosts++; continue; }
         for (const [k, g] of Object.entries(MEDIA_GROUPS)) {
             if (g.types.includes(i.type)) {
                 (groups[k] = groups[k] || []).push(i);
-                if (FILE_TYPES.has(i.type) && !hasFile(i)) lost++;
+                if (FILE_TYPES.has(i.type) && !hasFile(i)) {
+                    if (hasThumb(i)) thumbs++; else lost++;
+                }
             }
         }
     }
     const mediaCount = Object.values(groups).reduce((n, l) => n + l.length, 0);
-    return { texts, groups, mediaCount, lost, unsupported };
+    return { texts, groups, mediaCount, lost, thumbs, unsupported, ghosts };
 }
 
 /* ================= الإرسال ================= */
@@ -593,6 +718,7 @@ async function sendFlow(sock, jid, text, buttons, mentions) {
 }
 
 /* ================= استرجاع عنصر ميديا ================= */
+// بيرجّع: 'full' (الأصلي) | 'thumb' (مصغّرة بس) | false (مفيش)
 async function resendItem(sock, jid, item) {
     const cap = `*🗑️ ${fmtTime(item)}*${item.viewOnce ? ' 👁️' : ''}${item.content ? '\n' + item.content : ''}\n> *𝑆𝐴𝐾𝐴 𝐵𝑂𝑇*`;
 
@@ -600,20 +726,26 @@ async function resendItem(sock, jid, item) {
         const withCard = item.payload.contacts.filter(x => x.vcard).map(x => ({ vcard: x.vcard }));
         if (withCard.length) {
             await sock.sendMessage(jid, { contacts: { displayName: item.payload.displayName || item.payload.contacts[0].displayName || 'جهة اتصال', contacts: withCard } });
-            return true;
+            return 'full';
         }
         await plain(sock, jid, `*🗑️ ${fmtTime(item)}*\n${item.content}`);
-        return true;
+        return 'full';
     }
 
     if (item.type === 'locationMessage' && item.payload && Number.isFinite(item.payload.lat) && Number.isFinite(item.payload.lng)) {
         await sock.sendMessage(jid, { location: { degreesLatitude: item.payload.lat, degreesLongitude: item.payload.lng, name: item.payload.name || undefined, address: item.payload.address || undefined } });
-        return true;
+        return 'full';
     }
 
     if (!FILE_TYPES.has(item.type)) return false;
-    const buf = readMedia(item);
-    if (!buf) return false;
+    const buf = readFileSafe(item.mediaFileName);
+
+    if (!buf) {
+        const tb = readFileSafe(item.thumbFileName);       // نسخة مصغّرة لو الأصلي ما اتحمّلش
+        if (!tb) return false;
+        await sock.sendMessage(jid, { image: tb, caption: `${cap}\n\n⚠️ *نسخة مصغّرة فقط* (الأصلي ما اتحمّلش قبل ما يتمسح)` });
+        return 'thumb';
+    }
 
     switch (item.type) {
         case 'imageMessage':
@@ -628,7 +760,7 @@ async function resendItem(sock, jid, item) {
             await sock.sendMessage(jid, { document: buf, mimetype: item.mimetype || 'application/octet-stream', fileName: item.fileName || 'file', caption: cap }); break;
         default: return false;
     }
-    return true;
+    return 'full';
 }
 
 /* ================= الشاشات ================= */
@@ -642,24 +774,26 @@ function navButtons(c, { texts = true, media = true, home = true } = {}) {
     return b;
 }
 
-const memberLine = (c) => `*⌁ العضو* ❯ ${c.tagText}${c.name ? ` (${cut(c.name, 18)})` : ''}`;
+const memberLine = (c) => `*⌁ العضو* ${DOT} ${c.tagText}${c.name ? ` (${cut(c.name, 18)})` : ''}`;
 
 function sendHome(c) {
     const last = c.items[c.items.length - 1];
-    let t = `${FRAME_TOP}\n\n`;
+    let t = `${FRAME_TOP}\n\n${poem()}\n\n${SEP}\n\n`;
     t += `${memberLine(c)}\n`;
-    t += `*⌁ الإجمالي* ❯ *${c.items.length}*`;
-    if (last) t += `\n*⌁ آخر حذف* ❯ ${fmtTime(last)}`;
+    t += `*⌁ الإجمالي* ${DOT} *${c.items.length}*`;
+    if (last) t += `\n*⌁ آخر حذف* ${DOT} ${fmtTime(last)}`;
     t += `\n\n${SEP}\n\n`;
     t += `*${TITLE} المحتوى*\n\n`;
-    t += `📝 *النصوص* ❯ ${c.s.texts.length}\n`;
-    t += `🎬 *الميديا* ❯ ${c.s.mediaCount}`;
+    t += `📝 *النصوص* ${DOT} ${c.s.texts.length}\n`;
+    t += `🎬 *الميديا* ${DOT} ${c.s.mediaCount}`;
     const kinds = Object.entries(MEDIA_GROUPS).filter(([k]) => c.s.groups[k]);
     if (kinds.length) {
         t += `\n`;
-        for (const [k, g] of kinds) t += `      ⌲ ${g.icon} ${g.name} ❯ ${c.s.groups[k].length}\n`;
+        for (const [k, g] of kinds) t += `      ⌲ ${g.icon} ${g.name} ${DOT} ${c.s.groups[k].length}\n`;
     }
+    if (c.s.thumbs) t += `\n🖼️ *${c.s.thumbs}* متاحين كنسخة مصغّرة بس`;
     if (c.s.lost) t += `\n⚠️ *${c.s.lost}* ملف ما اتحفظ`;
+    if (c.s.ghosts) t += `\n🕳️ *${c.s.ghosts}* اتحذفت لحظياً (ما وصلتش للبوت)`;
     if (c.s.unsupported) t += `\n🔇 *${c.s.unsupported}* رسالة غير مدعومة`;
     t += `\n\n${SEP}\n\n*${DOT} اختار القسم من الأزرار تحت*\n\n${FRAME_BOT}`;
     return sendFlow(c.sock, c.jid, t, navButtons(c, { home: false }), [c.tagJid]);
@@ -719,8 +853,9 @@ function sendMediaMenu(c) {
     let t = `${FRAME_TOP}\n\n`;
     t += `*${TITLE} الميديا المحذوفة*\n${memberLine(c)}\n\n${SEP}\n\n`;
     for (const [k, g] of Object.entries(MEDIA_GROUPS)) {
-        if (c.s.groups[k]) t += `${g.icon} *${g.name}* ❯ ${c.s.groups[k].length}\n`;
+        if (c.s.groups[k]) t += `${g.icon} *${g.name}* ${DOT} ${c.s.groups[k].length}\n`;
     }
+    if (c.s.thumbs) t += `\n🖼️ *${c.s.thumbs}* متاحين كنسخة مصغّرة بس`;
     if (c.s.lost) t += `\n⚠️ *${c.s.lost}* ملف ما اتحفظ`;
     t += `\n\n${SEP}\n\n*${DOT} اختار النوع من الأزرار تحت*\n\n${FRAME_BOT}`;
 
@@ -756,15 +891,16 @@ async function restoreMedia(c, key, page) {
         const batch = selected.slice(start, end);
 
         let head = `${FRAME_TOP}\n\n*🚀 جاري استرجاع ${title}*\n${memberLine(c)}\n`;
-        head += `*📦 العدد:* ${batch.length} من ${selected.length}  |  *📄* ${page}/${pages}\n\n${FRAME_BOT}`;
+        head += `*⌁ العدد* ${DOT} ${batch.length} من ${selected.length}   *⌁ الصفحة* ${DOT} ${page}/${pages}\n\n${FRAME_BOT}`;
         await plain(c.sock, c.jid, head, [c.tagJid], c.quoted);
 
         const failed = [];
         let sent = 0;
+        let thumbsSent = 0;
         for (const item of batch) {
-            let ok = false;
-            try { ok = await resendItem(c.sock, c.jid, item); } catch (e) { console.error('[رادار] فشل إرسال:', item.type, e.message); }
-            if (ok) { sent++; await sleep(SEND_DELAY); }
+            let r = false;
+            try { r = await resendItem(c.sock, c.jid, item); } catch (e) { console.error('[رادار] فشل إرسال:', item.type, e.message); }
+            if (r) { sent++; if (r === 'thumb') thumbsSent++; await sleep(SEND_DELAY); }
             else failed.push(item);
         }
 
@@ -774,6 +910,7 @@ async function restoreMedia(c, key, page) {
         }
 
         let t = `${FRAME_TOP}\n\n*✅ تم استرجاع ${sent} من ${batch.length}*\n${memberLine(c)}\n`;
+        if (thumbsSent) t += `\n🖼️ ${thumbsSent} منهم نسخة مصغّرة بس`;
         if (start > 0) t += `\n📂 فيه ${start} أقدم لسه.`;
         t += `\n\n${FRAME_BOT}`;
         const buttons = [];
@@ -823,11 +960,10 @@ module.exports = {
                 return await plain(sock, jid, '🚨 *عذراً، هذا الأمر مخصص للمجموعات فقط!*', [], quoted);
             }
 
-            // الصلاحية: النخبة بس
-            const senders = [dg(msg.key.participant), dg(msg.key.participantAlt)].filter(Boolean);
-            const allowed = msg.key.fromMe || senders.some(n => { try { return isElite(n); } catch (e) { return false; } });
-            if (!allowed) {
-                return await plain(sock, jid, '⛔ *عذراً، هذا الأمر مخصص لطاقم المشرفين والنخبة فقط!*', [], quoted);
+            // الصلاحية: النخبة والمطور بس (الهوية بتتوسّع من بيانات الجروب: LID ورقم التليفون)
+            if (!(await isAllowed(sock, msg, jid))) {
+                const t = `${FRAME_TOP}\n\n⛔ *هذا الأمر مخصص للنخبة فقط*\n\n${poem()}\n\n${FRAME_BOT}`;
+                return await plain(sock, jid, t, [], quoted);
             }
 
             /* ----- قراءة الأمر ----- */
@@ -854,7 +990,7 @@ module.exports = {
             const digits = explicit || dg(rawJid);
 
             if (!digits) {
-                let t = `${FRAME_TOP}\n\n`;
+                let t = `${FRAME_TOP}\n\n${poem()}\n\n${SEP}\n\n`;
                 t += `*${TITLE} الطريقة*\n\n`;
                 t += `اعمل *Reply* على رسالة من العضو، أو اعمله *Mention*، وبعدها اكتب الأمر.\n\n${SEP}\n\n`;
                 t += `*${TITLE} الأوامر*\n\n`;
@@ -873,7 +1009,7 @@ module.exports = {
             if (mode === 'clear') {
                 const n = clearFor(jid, set);
                 const tagJid = rawJid || `${digits}@s.whatsapp.net`;
-                const t = `${FRAME_TOP}\n\n*🗑️ تم تفريغ السجل*\n\n*⌁ العضو* ❯ @${dg(tagJid)}\n*⌁ اتمسح* ❯ *${n}*\n\n${FRAME_BOT}`;
+                const t = `${FRAME_TOP}\n\n*🗑️ تم تفريغ السجل*\n\n*⌁ العضو* ${DOT} @${dg(tagJid)}\n*⌁ اتمسح* ${DOT} *${n}*\n\n${FRAME_BOT}`;
                 return await plain(sock, jid, t, [tagJid], quoted);
             }
 
@@ -881,7 +1017,7 @@ module.exports = {
             const tagJid = items.slice().reverse().find(i => i.jid)?.jid || rawJid || `${digits}@s.whatsapp.net`;
 
             if (!items.length) {
-                let t = `${FRAME_TOP}\n\n*📭 لا يوجد شيء مسجّل*\n\n*⌁ العضو* ❯ @${dg(tagJid)}\n\n${SEP}\n\n`;
+                let t = `${FRAME_TOP}\n\n*📭 لا يوجد شيء مسجّل*\n\n*⌁ العضو* ${DOT} @${dg(tagJid)}\n\n${SEP}\n\n`;
                 t += `الرادار بيسجّل من لحظة تشغيل البوت، وبيمسك *حذف للجميع* بس.\n\n${FRAME_BOT}`;
                 return await plain(sock, jid, t, [tagJid], quoted);
             }
