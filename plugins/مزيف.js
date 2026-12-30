@@ -4,9 +4,11 @@ const { jidDecode, getContentType } = require('@whiskeysockets/baileys');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // ⚙️ إعدادات سريعة
+const SHOW_TEXT = false;       // false = يبان صندوق الاقتباس بس من غير أي كلام من البوت
 const DELETE_COMMAND = true;   // يمسح رسالة الأمر بعد ما يبعت المزيف
 const DELETE_DELAY = 400;      // مدة الانتظار قبل المسح (ms)
 const MAX_LEN = 4000;          // أقصى طول للنص
+const BLANK = '\u200B';        // حرف خفي عشان الفقاعة تطلع فاضية
 
 const decode = jid => (jidDecode(jid)?.user || String(jid).split('@')[0]) + '@s.whatsapp.net';
 const numOf = jid => decode(jid).split('@')[0];
@@ -87,7 +89,7 @@ module.exports = {
 
             // 🔹 نبعت المزيف: صندوق الاقتباس بياخد اسم وصورة الشخص
             await sock.sendMessage(groupJid, {
-                text: fakeText,
+                text: SHOW_TEXT ? fakeText : BLANK,
                 contextInfo: {
                     mentionedJid: [target],
                     participant: target,
