@@ -61,6 +61,11 @@ function hasViewOnce(m) {
     return false;
 }
 
+function inlineViewOnce(m) {
+    const inner = unwrap(m) || {};
+    return !!(inner.imageMessage?.viewOnce || inner.videoMessage?.viewOnce || inner.audioMessage?.viewOnce);
+}
+
 function pickMedia(inner) {
     if (!inner) return null;
     if (inner.imageMessage) return { type: 'image', obj: inner.imageMessage, caption: inner.imageMessage.caption || '' };
@@ -107,12 +112,28 @@ function prune() {
 // 🔹 بيتنادى من index.js مع كل رسالة: بيحفظ العرض لحظة وصوله
 async function capture(sock, m) {
     try {
-        if (!m?.message || !m.key?.id) return;
-        if (!hasViewOnce(m.message)) return;
+        if (!m?.key?.id) return;
+
+        // 🔹 واتساب بيمنع وصول بعض الرسائل لأجهزة الويب (والبوت منها)
+        if (m.key?.isViewOnce || (Array.isArray(m.messageStubParameters) && m.messageStubParameters.length)) {
+            const reason = JSON.stringify(m.messageStubParameters || []);
+            console.log('🕸 تعرية: واتساب منع وصول العرض →', reason, '| isViewOnce:', !!m.key?.isViewOnce);
+            lastDiag = `❌ واتساب منع وصول العرض للبوت\n▸ السبب: ${reason}\n▸ isViewOnce: ${!!m.key?.isViewOnce}`;
+            return;
+        }
+
+        if (!m.message) return;
+
+        const isVO = hasViewOnce(m.message) || inlineViewOnce(m.message);
+        if (!isVO) return;
 
         const media = pickMedia(unwrap(m.message));
         if (!media) return;
-        if (!media.obj.url && !media.obj.directPath) return;
+        if (!media.obj.url && !media.obj.directPath) {
+            console.log('🕸 تعرية: العرض وصل من غير مسار تحميل');
+            lastDiag = '❌ العرض وصل من غير مسار تحميل، يعني واتساب بعته ناقص.';
+            return;
+        }
 
         if (media.obj.fileLength && Number(media.obj.fileLength) > MAX_ONE) return;
 
@@ -130,6 +151,8 @@ async function capture(sock, m) {
             ts: Date.now()
         }));
         prune();
+        console.log('🕸 تعرية: اتحفظ عرض', media.type, buffer.length, 'بايت');
+        lastDiag = `✅ آخر عرض اتحفظ تمام\n▸ النوع: ${media.type}\n▸ الحجم: ${(buffer.length / 1024).toFixed(0)} كيلو`;
     } catch (e) {
         console.error('❌ تعرية capture:', e?.message || e);
     }
@@ -137,6 +160,9 @@ async function capture(sock, m) {
 
 // 🔹 تسليح الرادار: بيتعلق على أول استخدام، من غير أي تعديل في index.js
 const armedSocks = new WeakSet();
+
+// 🔹 آخر تشخيص، بيتبعت في الواتساب لما تكتب .تعرية سبب
+let lastDiag = 'لسه مفيش أي عرض وصل بعد ما الرادار اتسلح.';
 
 function arm(sock) {
     try {
@@ -185,7 +211,7 @@ ${FRAME}`;
 const noCache = `${HEAD}
 
 ❌  ❝ ذَهَبَ ٱلْأَثَرُ قَبْلَ أَنْ نَصِلَ إِلَيْهِ ❞
-❖ ٱلْعَرْضُ وَصَلَ قَبْلَ تَشْغِيلِ ٱلرَّادَارِ، أَوْ مَرَّتْ عَلَيْهِ أَيَّامٌ فَمُسِحَ
+❖ ٱلْعَرْضُ وَصَلَ قَبْلَ تَشْغِيلِ ٱلرَّادَارِ، أَوْ أَنَّ وَاتْسَابَ مَنَعَ وُصُولَهُ لِلْبُوتِ
 
 ${FRAME}`;
 
@@ -219,6 +245,18 @@ module.exports = {
             // 🔹 أمر مخفي: تفريغ المخزن (مكتوب مش زرار)
             const rawText = String(msg.message?.conversation || msg.message?.extendedTextMessage?.text || '').trim();
             const sub = rawText.replace(/^\S+\s*/, '').trim();
+
+            if (sub === 'سبب') {
+                return await reply(`${FRAME}
+🕸  𝑺𝑨𝑲𝑨𝑴𝑶𝑻𝑶  🕸
+${FRAME}
+
+❖ 🔎  آخِرُ تَشْخِيصٍ لِلرَّادَار
+
+${lastDiag}
+
+${FRAME}`);
+            }
 
             if (sub === 'حذف') {
                 let count = 0;
