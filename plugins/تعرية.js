@@ -1,6 +1,13 @@
 const { downloadContentFromMessage, jidDecode } = require('@whiskeysockets/baileys');
 const { eliteNumbers } = require('../haykala/elite.js');
 
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// ═══ ستايل SAKA BOT ═══
+const FRAME = '⛩️═══════════════════════⛩️';
+const HEAD = `${FRAME}\n🕸  𝑺𝑨𝑲𝑨𝑴𝑶𝑻𝑶  🕸\n${FRAME}`;
+const FOOT = `🕸 𝑺𝑨𝑲𝑨 • 𝑻𝒉𝒆 𝑺𝒉𝒂𝒅𝒐𝒘 𝑻𝒉𝒂𝒕 𝑵𝒆𝒗𝒆𝒓 𝑳𝒆𝒂𝒗𝒆𝒔 🕸`;
+
 const decode = jid => {
     if (!jid) return '';
     try {
@@ -11,84 +18,179 @@ const decode = jid => {
     }
 };
 
-async function downloadMediaBuffer(mediaObj, mediaType) {
-    try {
-        const stream = await downloadContentFromMessage(mediaObj, mediaType);
-        let buffer = Buffer.from([]);
-        for await (const chunk of stream) {
-            buffer = Buffer.concat([buffer, chunk]);
-        }
-        return buffer.length > 0 ? buffer : null;
-    } catch (err) {
-        return null;
+// 🔹 أي قشرة ممكن واتساب يغلّف بيها الرسالة
+const WRAPPERS = [
+    'ephemeralMessage',
+    'viewOnceMessage',
+    'viewOnceMessageV2',
+    'viewOnceMessageV2Extension',
+    'documentWithCaptionMessage',
+    'editedMessage',
+    'deviceSentMessage'
+];
+
+function unwrap(m) {
+    let cur = m;
+    let guard = 0;
+    while (cur && guard++ < 10) {
+        const key = WRAPPERS.find(w => cur?.[w]?.message);
+        if (!key) break;
+        cur = cur[key].message;
     }
+    return cur;
 }
+
+function pickMedia(inner) {
+    if (!inner) return null;
+    if (inner.imageMessage) return { type: 'image', obj: inner.imageMessage, caption: inner.imageMessage.caption || '' };
+    if (inner.videoMessage) return { type: 'video', obj: inner.videoMessage, caption: inner.videoMessage.caption || '' };
+    if (inner.audioMessage) return { type: 'audio', obj: inner.audioMessage, caption: '' };
+    return null;
+}
+
+async function downloadMediaBuffer(mediaObj, mediaType) {
+    const stream = await downloadContentFromMessage(mediaObj, mediaType);
+    let buffer = Buffer.from([]);
+    for await (const chunk of stream) {
+        buffer = Buffer.concat([buffer, chunk]);
+    }
+    return buffer.length > 0 ? buffer : null;
+}
+
+const deny = `${FRAME}
+⛔  رَدُّ ٱلنِّظَام
+${FRAME}
+
+❖ هَذَا ٱلْأَمْرُ لِلنُّخْبَةِ فَقَطْ
+❖ وَٱلظِّلُّ لَا يَفْتَحُ بَابَهُ لِأَحَدٍ
+
+${FRAME}`;
+
+const help = `${HEAD}
+
+❖ 👁️  رَادَارُ ٱلتَّعْرِيَة
+
+▸ ٱعْمَلْ رَدًّا عَلَىٰ رِسَالَةِ ٱلْعَرْضِ لِمَرَّةٍ وَاحِدَة
+▸ وَٱكْتُبْ  .تعرية
+▸ وَسَيَنْكَشِفُ مَا أَخْفَاهُ ٱلظِّلُّ
+
+${FRAME}
+
+❝ مَا أَخْفَاهُ ٱلنَّاسُ فِي ٱلظُّلْمَةِ.. يَرَاهُ سَاكَا فِي ٱلنُّورِ ❞
+❝ وَمَا ظَنَنْتَ أَنَّهُ مَاتَ.. يَحْيَا مَتَىٰ شَاءَ ٱلظِّلُّ ❞
+
+${FRAME}`;
+
+const notMedia = `${HEAD}
+
+⚠️  ❝ مَا رَدَدْتَ عَلَيْهِ لَيْسَ مَا نَبْحَثُ عَنْهُ ❞
+❖ ٱلْأَمْرُ يَعْمَلُ عَلَىٰ صُورَةٍ أَوْ فِيدْيُو أَوْ صَوْتٍ لِمَرَّةٍ وَاحِدَة
+
+${FRAME}`;
+
+const noPath = `${HEAD}
+
+❌  ❝ ذَهَبَ ٱلْأَثَرُ قَبْلَ أَنْ نَصِلَ إِلَيْهِ ❞
+❖ ٱلْعَرْضُ ٱتُّفِتَحَ سَابِقًا فَمُسِحَ مَسَارُهُ
+
+${FRAME}`;
+
+const fail = reason => `${HEAD}
+
+❌  ❝ ٱنْكَسَرَ ٱلْخَتْمُ وَلَمْ يَنْفَتِحِ ٱلْبَابُ ❞
+
+▸ ${reason}
+
+${FRAME}`;
 
 module.exports = {
     command: 'تعرية',
     description: 'كشف واسترجاع صور وفيديوهات العرض لمرة واحدة بالرد عليها (خاص ومجموعات)',
     category: 'tools',
+
     async execute(sock, msg, args) {
+        const remoteJid = msg.key.remoteJid;
+        const reply = text => sock.sendMessage(remoteJid, { text }, { quoted: msg }).catch(() => {});
+
         try {
-            const remoteJid = msg.key.remoteJid;
-
-            // تحديد المرسل سواء في الخاص أو الجروب
+            // 🔹 تحديد المرسل سواء في الخاص أو الجروب
             const senderJid = remoteJid.endsWith('@g.us') ? (msg.key.participant || remoteJid) : remoteJid;
-            const sender = decode(senderJid);
-            const senderLid = sender.split('@')[0];
+            const senderLid = decode(senderJid).split('@')[0];
 
-            // التحقق من الصلاحيات (النخبة أو البوت نفسه)
-            if (!eliteNumbers.includes(senderLid) && !msg.key.fromMe) {
-                return await sock.sendMessage(remoteJid, { text: '⛔ *عذراً، هذا الأمر مخصص لطاقم المشرفين والنخبة فقط!*' }, { quoted: msg });
+            // 🔹 النخبة فقط
+            if (!eliteNumbers.includes(senderLid)) {
+                return await reply(deny);
             }
 
-            const context = msg.message?.extendedTextMessage?.contextInfo;
-            const quotedMessage = context?.quotedMessage;
+            const context = msg.message?.extendedTextMessage?.contextInfo
+                || msg.message?.imageMessage?.contextInfo
+                || msg.message?.videoMessage?.contextInfo;
 
-            if (!quotedMessage) {
-                let helpText = `╔══════════════════════╗\n`;
-                helpText += `   👁️ **نظام رادار التعرية** 👁\n`;
-                helpText += `╚══════════════════════╝\n\n`;
-                helpText += `⚠️ *قم بعمل **Reply** (رد) على رسالة العرض لمرة واحدة واكتب \`.تعرية\` لكشفها فوراً!*`;
-                return await sock.sendMessage(remoteJid, { text: helpText }, { quoted: msg });
+            const quotedRaw = context?.quotedMessage;
+
+            if (!quotedRaw) return await reply(help);
+
+            // 🔹 نفك كل القشور لحد ما نوصل للميديا
+            const inner = unwrap(quotedRaw);
+            const media = pickMedia(inner);
+
+            if (!media) return await reply(notMedia);
+
+            // 🔹 لو مفيش مسار تحميل، مفيش فايدة من المحاولة
+            if (!media.obj.url && !media.obj.directPath) return await reply(noPath);
+
+            // 🔹 محاولتين قبل ما نستسلم
+            let buffer = null;
+            let lastErr = null;
+            for (let attempt = 1; attempt <= 2 && !buffer; attempt++) {
+                try {
+                    buffer = await downloadMediaBuffer(media.obj, media.type);
+                } catch (err) {
+                    lastErr = err;
+                    await sleep(400);
+                }
             }
 
-            let innerMsg = quotedMessage;
-            ['ephemeralMessage', 'viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension', 'documentWithCaptionMessage'].forEach(wrapper => {
-                if (innerMsg?.[wrapper]?.message) innerMsg = innerMsg[wrapper].message;
-            });
-
-            let mediaType = null;
-            let mediaObj = null;
-            let caption = '';
-
-            if (innerMsg.imageMessage) {
-                mediaType = 'image';
-                mediaObj = innerMsg.imageMessage;
-                caption = innerMsg.imageMessage.caption || '';
-            } else if (innerMsg.videoMessage) {
-                mediaType = 'video';
-                mediaObj = innerMsg.videoMessage;
-                caption = innerMsg.videoMessage.caption || '';
-            }
-
-            if (!mediaType || !mediaObj) {
-                return await sock.sendMessage(remoteJid, { text: '⚠️ *الرسالة التي قمت بالرد عليها ليست صورة أو فيديو عرض لمرة واحدة!*' }, { quoted: msg });
-            }
-
-            const buffer = await downloadMediaBuffer(mediaObj, mediaType);
             if (!buffer || buffer.length === 0) {
-                return await sock.sendMessage(remoteJid, { text: '❌ *فشل سحب وفك تشفير ملف الميديا!*' }, { quoted: msg });
+                console.error('❌ تعرية: فشل التحميل →', lastErr?.message || lastErr || 'buffer فاضي');
+                return await reply(fail(lastErr?.message || 'مفيش بيانات'));
             }
 
-            if (mediaType === 'image') {
-                await sock.sendMessage(remoteJid, { image: buffer, caption: `🎯 *تم كشف صورة العرض بنجاح*\n💬 ${caption}` }, { quoted: msg });
-            } else if (mediaType === 'video') {
-                await sock.sendMessage(remoteJid, { video: buffer, caption: `🎯 *تم كشف فيديو العرض بنجاح*\n💬 ${caption}` }, { quoted: msg });
+            const note = media.caption ? `\n\n💬 ${media.caption}` : '';
+
+            if (media.type === 'image') {
+                await sock.sendMessage(remoteJid, {
+                    image: buffer,
+                    caption: `${FRAME}
+❖ 🎯  تَمَّ كَشْفُ صُورَةِ ٱلْعَرْضِ
+❖ ❝ كَشَفَ ٱلظِّلُّ مَا غَطَّاهُ ٱلْخَجَلُ ❞
+${FRAME}${note}
+
+${FOOT}`
+                }, { quoted: msg });
+            } else if (media.type === 'video') {
+                await sock.sendMessage(remoteJid, {
+                    video: buffer,
+                    caption: `${FRAME}
+❖ 🎯  تَمَّ كَشْفُ فِيدْيُو ٱلْعَرْضِ
+❖ ❝ مَا سَتَرَهُ ٱللَّيْلُ.. جَاءَ بِهِ ٱلظِّلُّ نَهَارًا ❞
+${FRAME}${note}
+
+${FOOT}`
+                }, { quoted: msg });
+            } else {
+                await sock.sendMessage(remoteJid, {
+                    audio: buffer,
+                    mimetype: media.obj.mimetype || 'audio/ogg; codecs=opus',
+                    ptt: !!media.obj.ptt
+                }, { quoted: msg });
             }
 
         } catch (err) {
-            console.error(err);
+            console.error('❌ تعرية:', err);
+            await sock.sendMessage(remoteJid, {
+                text: fail(err.message || String(err))
+            }, { quoted: msg }).catch(() => {});
         }
     }
 };
