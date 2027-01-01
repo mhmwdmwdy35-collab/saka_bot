@@ -3,16 +3,12 @@ const fsp = require('fs/promises');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
+const axios = require('axios');
+const cheerio = require('cheerio');
 const { execFile } = require('child_process');
 const { promisify } = require('util');
 
 const execFileAsync = promisify(execFile);
-
-// 🔹 لو مكتبة ناقصة، البوت مايقفش
-let axios = null;
-let cheerio = null;
-try { axios = require('axios'); } catch (e) { console.error('❌ تنزيل: axios مش متثبت'); }
-try { cheerio = require('cheerio'); } catch (e) { console.error('❌ تنزيل: cheerio مش متثبت'); }
 
 /* ================= الإعدادات ================= */
 const MAX_IMAGES = 10;
@@ -67,28 +63,6 @@ function findVideoUrl(html) {
   const all = text.match(/https?:\/\/v\d*\.pinimg\.com\/videos\/[^"'\\\s<>]+?\.mp4/gi) || [];
   if (!all.length) return null;
   return all.find(u => /720p|1080p|expMp4/i.test(u)) || all[0];
-}
-
-function findVideoUrls(html) {
-  const text = html.replace(/\\u002F/g, '/').replace(/\\\//g, '/');
-  return [...new Set(text.match(/https?:\/\/v\d*\.pinimg\.com\/videos\/[^"'\\\s<>]+?\.mp4/gi) || [])];
-}
-
-// لو فيديو معيّن كبير على واتساب، نجيب نسخة أصغر من نفس الصفحة
-async function smallerVideo(pinUrl, maxBytes) {
-  try {
-    const { html } = await getHtml(pinUrl);
-    const urls = findVideoUrls(html);
-    for (const u of urls) {
-      try {
-        const b = await getBuffer(u, Math.max(512 * 1024, maxBytes - 1));
-        if (b.length > 5000 && b.length < maxBytes) return b;
-      } catch (e) { /* كبير، جرّب اللي بعده */ }
-    }
-  } catch (e) {
-    console.error('[تنزيل] تعذّر جلب نسخة أصغر:', e.message);
-  }
-  return null;
 }
 
 function findImageUrl(html) {
@@ -237,11 +211,6 @@ module.exports = {
     const reply = (text) => sock.sendMessage(jid, { text }, { quoted: msg });
     const react = (emoji) => sock.sendMessage(jid, { react: { text: emoji, key: msg.key } }).catch(() => {});
 
-    // 🔹 لو المكتبات ناقصة
-    if (!axios || !cheerio) {
-      return reply(wrap('❌ *نَاقِصُ مَكْتَبَات*', `❯ ${!axios ? 'axios ' : ''}${!cheerio ? 'cheerio' : ''}\n\nٱكْتُبْ فِي ٱلسِّيرْفَر:  npm i axios cheerio`));
-    }
-
     const list = (msg.args || args || []).map(String).filter(Boolean);
     const typed = list.join(' ');
 
@@ -270,25 +239,8 @@ module.exports = {
           return reply(wrap('❌ *ٱلرَّابِطُ لَمْ يُفْتَحْ*', '❯ مَا فِيهِ فِيدْيُو وَلَا صُورَة\n❯ تَأَكَّدْ أَنَّهُ Pin عَامّ'));
         }
         const caption = `${LINE}\n${r.type === 'video' ? '🎬 *Pinterest*' : '📸 *Pinterest*'}\n🔗 ${r.link}\n${FOOT}`;
-
-        if (r.type === 'video') {
-          try {
-            await sock.sendMessage(jid, { video: r.buffer, mimetype: 'video/mp4', caption }, { quoted: msg });
-            return react('✅');
-          } catch (e) {
-            console.error('[تنزيل] فشل إرسال الفيديو بالجودة الأصلية:', e.message);
-            // نجرب نسخة أصغر من نفس الصفحة بدل ما الطلب يضيع
-            const smaller = await smallerVideo(r.link, 16 * 1024 * 1024);
-            if (smaller) {
-              await sock.sendMessage(jid, { video: smaller, mimetype: 'video/mp4', caption }, { quoted: msg });
-              return react('✅');
-            }
-            await react('❌');
-            return reply(wrap('❌ *ٱلْفِيدْيُو كَبِير*', '❯ وَاتْسَابُ رَفَضَ ٱلْحَجْمَ\n❯ جَرِّبْ رَابِطًا آخَرَ أَوْ جَوْدَةً أَقَلّ'));
-          }
-        }
-
-        await sock.sendMessage(jid, { image: r.buffer, caption }, { quoted: msg });
+        if (r.type === 'video') await sock.sendMessage(jid, { video: r.buffer, mimetype: 'video/mp4', caption }, { quoted: msg });
+        else await sock.sendMessage(jid, { image: r.buffer, caption }, { quoted: msg });
         return react('✅');
       }
 
