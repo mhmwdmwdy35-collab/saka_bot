@@ -3,20 +3,24 @@ const fsp = require('fs/promises');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
-const axios = require('axios');
-const cheerio = require('cheerio');
 const { execFile } = require('child_process');
 const { promisify } = require('util');
 
 const execFileAsync = promisify(execFile);
+
+// 🔹 لو مكتبة ناقصة، البوت مايقفش
+let axios = null;
+let cheerio = null;
+try { axios = require('axios'); } catch (e) { console.error('❌ تنزيل: axios مش متثبت'); }
+try { cheerio = require('cheerio'); } catch (e) { console.error('❌ تنزيل: cheerio مش متثبت'); }
 
 /* ================= الإعدادات ================= */
 const MAX_IMAGES = 10;
 const MAX_VIDEOS = 5;
 const DEFAULT_COUNT = 3;
 const MAX_CANDIDATES = 15;                    // أقصى عدد Pins نجرّبها في بحث الفيديو
-const MAX_VIDEO_BYTES = 60 * 1024 * 1024;
-const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
+const MAX_VIDEO_BYTES = 16 * 1024 * 1024;     // حد واتساب للفيديو
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;     // حد واتساب للصورة
 const SEARCH_BUDGET_MS = 120000;              // أقصى وقت لبحث الفيديو
 const BIN_DIR = process.env.YTDLP_DIR || path.join(os.tmpdir(), 'ytdlp-bin');
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
@@ -25,8 +29,27 @@ const HEADERS = { 'User-Agent': UA, 'Accept-Language': 'en-US,en;q=0.9' };
 const PIN_RE = /https?:\/\/(?:[\w-]+\.)?(?:pinterest\.[a-z.]+|pin\.it)\/[^\s"'<>\\]+/i;
 const VIDEO_WORDS = ['فيديو', 'فيديوهات', 'ڤيديو', 'video', 'videos'];
 
+/* ================= التصميم (SAKA BOT) ================= */
+const LINE = '⛩️━━━━━━━━━━━━━━━⛩️';
+const HEAD = (sub) => `${LINE}\n🕸  *𝑺𝑨𝑲𝑨 𝑩𝑶𝑻*  🕸\n${sub}\n${LINE}`;
+const FOOT = '🕸 *𝑺𝑨𝑲𝑨 𝑩𝑶𝑻* — ظِلٌّ لَا يَنَامُ';
+const SEP = '┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈';
+const DOT = '❯';
+const TITLE = '❖';
+const POEM = '❝ مَا شِئْتَ مِنْ صُوَرٍ وَمَقَاطِعَ نَادِرَةٍ ❞\n❝ يَجِيئُكَ بِهَا ظِلُّ سَاكَا مِنْ بِنْتَرِسْتَ ❞';
+const IMAGE_POEM = '❝ صُوَرٌ تَسْكُنُ ٱلْعَيْنَ قَبْلَ ٱلْيَدِ ❞\n❝ يَأْتِيهَا ٱلظِّلُّ مِنْ حَيْثُ لَا تَظُنُّ ❞';
+const VIDEO_POEM = '❝ مَشَاهِدُ تَجْرِي وَلَا تَتَكَلَّمُ ❞\n❝ وَسَاكَا يَحْفَظُ مَا مَرَّ فَلَا يُنْسَىٰ ❞';
+const wrap = (title, body) => `${HEAD(title)}\n\n${body}\n\n${FOOT}`;
+
 const norm = s => String(s || '').toLowerCase().replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي').trim();
 const shuffle = arr => { const a = [...arr]; for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+
+// نتأكد إن اللي نزلناه صورة فعلاً مش صفحة خطأ
+function looksLikeImage(b) {
+  if (!b || b.length < 1000) return false;
+  const h4 = b.subarray(0, 4).toString('latin1');
+  return (b[0] === 0xFF && b[1] === 0xD8) || (b[0] === 0x89 && h4.slice(1, 4) === 'PNG') || h4 === 'RIFF' || h4.slice(0, 3) === 'GIF';
+}
 
 /* ================= أدوات الشبكة ================= */
 async function getHtml(url) {
@@ -93,7 +116,7 @@ async function ytDlpVideo(url) {
   const prefix = `pin_${crypto.randomBytes(5).toString('hex')}`;
   const tpl = path.join(os.tmpdir(), `${prefix}.%(ext)s`);
   try {
-    await execFileAsync(bin, ['-f', 'best[ext=mp4]/best', '--no-playlist', '--no-warnings', '--max-filesize', '60M', '-o', tpl, url],
+    await execFileAsync(bin, ['-f', 'best[ext=mp4]/best', '--no-playlist', '--no-warnings', '--max-filesize', '16M', '-o', tpl, url],
       { timeout: 180000, maxBuffer: 16 * 1024 * 1024 });
   } catch (e) {
     throw new Error('YTDLP_FAIL:' + String(e.stderr || e.message || '').slice(-200));
@@ -136,7 +159,7 @@ async function resolvePin(pinUrl, { videoOnly = false, allowYtDlp = false } = {}
       for (const u of [toOriginal(img), img]) {
         try {
           const buffer = await getBuffer(u, MAX_IMAGE_BYTES);
-          if (buffer.length > 1000) return { type: 'image', buffer, link };
+          if (looksLikeImage(buffer)) return { type: 'image', buffer, link };
         } catch (e) { /* جرّب اللي بعده */ }
       }
     }
@@ -199,6 +222,11 @@ module.exports = {
     const reply = (text) => sock.sendMessage(jid, { text }, { quoted: msg });
     const react = (emoji) => sock.sendMessage(jid, { react: { text: emoji, key: msg.key } }).catch(() => {});
 
+    // 🔹 لو المكتبات ناقصة
+    if (!axios || !cheerio) {
+      return reply(wrap('❌ *نَاقِصُ مَكْتَبَات*', `❯ ${!axios ? 'axios ' : ''}${!cheerio ? 'cheerio' : ''}\n\nٱكْتُبْ فِي ٱلسِّيرْفَر:  npm i axios cheerio`));
+    }
+
     const list = (msg.args || args || []).map(String).filter(Boolean);
     const typed = list.join(' ');
 
@@ -209,13 +237,12 @@ module.exports = {
     const linkHit = typed.match(PIN_RE) || quotedText.match(PIN_RE);
 
     if (!linkHit && !list.length) {
-      return reply(
-        '📌 *تنزيل من بنترست*\n\n' +
-        '🖼️ صور: .تنزيل قطط 5\n' +
-        '🎬 فيديوهات: .تنزيل فيديو انمي 3\n' +
-        '🔗 من رابط: .تنزيل https://pin.it/xxxx\n' +
-        '(أو ارد على رسالة فيها الرابط بـ .تنزيل)'
-      );
+      return reply(`${HEAD('📌 *تنزيل من بنترست*')}\n\n${POEM}\n\n${SEP}\n\n` +
+        `*${TITLE} الاستخدام*\n\n` +
+        `🖼️ صور ${DOT} .تنزيل قطط 5\n` +
+        `🎬 فيديوهات ${DOT} .تنزيل فيديو انمي 3\n` +
+        `🔗 من رابط ${DOT} .تنزيل https://pin.it/xxxx\n\n` +
+        `💡 أو اعمل رد على رسالة فيها الرابط واكتب .تنزيل\n\n${FOOT}`);
     }
 
     try {
@@ -225,9 +252,9 @@ module.exports = {
         const r = await resolvePin(linkHit[0], { allowYtDlp: true });
         if (!r) {
           await react('❌');
-          return reply('❌ ملقيتش فيديو أو صورة في الرابط ده. اتأكد إنه Pin عام (مش خاص).');
+          return reply(wrap('❌ *ٱلرَّابِطُ لَمْ يُفْتَحْ*', '❯ مَا فِيهِ فِيدْيُو وَلَا صُورَة\n❯ تَأَكَّدْ أَنَّهُ Pin عَامّ'));
         }
-        const caption = `${r.type === 'video' ? '🎬' : '📸'} *Pinterest*\n🔗 ${r.link}`;
+        const caption = `${LINE}\n${r.type === 'video' ? '🎬 *Pinterest*' : '📸 *Pinterest*'}\n🔗 ${r.link}\n${FOOT}`;
         if (r.type === 'video') await sock.sendMessage(jid, { video: r.buffer, mimetype: 'video/mp4', caption }, { quoted: msg });
         else await sock.sendMessage(jid, { image: r.buffer, caption }, { quoted: msg });
         return react('✅');
@@ -241,20 +268,22 @@ module.exports = {
       let count = DEFAULT_COUNT;
       const last = words[words.length - 1];
       if (words.length > 1 && /^\d+$/.test(last)) { count = parseInt(last, 10); words.pop(); }
-      else if (words.length === 1 && /^\d+$/.test(last)) { return reply('❌ اكتب كلمة البحث الأول. مثال: .تنزيل قطط 5'); }
+      else if (words.length === 1 && /^\d+$/.test(last)) {
+        return reply(wrap('❌ *نَاقِصُ ٱلْكَلِمَة*', '❯ ٱكْتُبِ ٱلْكَلِمَةَ أَوَّلًا\n❯ مِثَال: .تنزيل قطط 5'));
+      }
       const query = words.join(' ').trim();
-      if (!query) return reply('❌ اكتب كلمة البحث. مثال: .تنزيل فيديو انمي 3');
+      if (!query) return reply(wrap('❌ *نَاقِصُ ٱلْكَلِمَة*', '❯ ٱكْتُبِ ٱلْكَلِمَةَ بَعْدَ ٱلْأَمْر\n❯ مِثَال: .تنزيل فيديو انمي 3'));
       count = Math.max(1, Math.min(count, isVideo ? MAX_VIDEOS : MAX_IMAGES));
 
       /* ---------- بحث الفيديو ---------- */
       if (isVideo) {
         await react('🎬');
-        await reply(`🔎 جاري البحث عن *${count}* فيديو لـ *${query}* من بنترست...\n(ممكن ياخد دقيقة)`);
+        await reply(`${HEAD('🎬 *تنزيل فيديوهات*')}\n\n${VIDEO_POEM}\n\n${SEP}\n\n*⌁ البحث* ${DOT} ${query}\n*⌁ العدد* ${DOT} ${count}\n\n⏳ جاري البحث، ممكن ياخد دقيقة...\n\n${FOOT}`);
 
         const candidates = await searchPins(query);
         if (!candidates.length) {
           await react('❌');
-          return reply('❌ ملقيتش نتايج. جرّب كلمة تانية (الإنجليزي بيدّي نتايج أكتر).');
+          return reply(wrap('❌ *لَا نَتِيجَة*', '❯ ٱلظِّلُّ بَحَثَ وَلَمْ يَجِدْ\n❯ جَرِّبْ كَلِمَةً أُخْرَىٰ، ٱلْإِنْجِلِيزِيُّ بِيْدِّي نَتَائِجَ أَكْتَر'));
         }
 
         const started = Date.now();
@@ -268,7 +297,7 @@ module.exports = {
           try {
             await sock.sendMessage(jid, {
               video: r.buffer, mimetype: 'video/mp4',
-              caption: `🎬 فيديو ${sent + 1}/${count} — "${query}"\n🔗 ${pin}`
+              caption: `${LINE}\n🎬 *فيديو ${sent + 1}/${count}* ${DOT} "${query}"\n🔗 ${pin}\n${FOOT}`
             }, { quoted: msg });
             sent++;
           } catch (e) {
@@ -278,20 +307,20 @@ module.exports = {
 
         if (!sent) {
           await react('❌');
-          return reply('❌ جرّبت ' + tried + ' نتيجة وملقيتش فيها فيديو يتحمّل. جرّب كلمة تانية أو رابط مباشر.');
+          return reply(wrap('❌ *لَا فِيدْيُو*', `❯ جَرَّبْتُ ${tried} نَتِيجَة\n❯ جَرِّبْ كَلِمَةً أُخْرَىٰ أَوْ رَابِطًا مُبَاشِرًا`));
         }
-        if (sent < count) await reply(`ℹ️ لقيت ${sent} فيديو بس من ${count} (جرّبت ${tried} نتيجة).`);
+        if (sent < count) await reply(wrap('ℹ️ *نَتِيجَةٌ نَاقِصَة*', `❯ ٱلْمَوْجُود: ${sent} مِنْ ${count}\n❯ جَرَّبْتُ ${tried} نَتِيجَة`));
         return react('✅');
       }
 
       /* ---------- بحث الصور ---------- */
       await react('📺');
-      await reply(`📥 جاري تنزيل *${count}* صورة لـ *${query}* ...`);
+      await reply(`${HEAD('🖼️ *تنزيل صور*')}\n\n${IMAGE_POEM}\n\n${SEP}\n\n*⌁ البحث* ${DOT} ${query}\n*⌁ العدد* ${DOT} ${count}\n\n⏳ جاري التنزيل...\n\n${FOOT}`);
 
       const items = await searchImages(query);
       if (!items.length) {
         await react('❌');
-        return reply('❌ لم يتم العثور على صور.');
+        return reply(wrap('❌ *لَا صُوَر*', '❯ ٱلظِّلُّ بَحَثَ وَلَمْ يَجِدْ\n❯ جَرِّبْ كَلِمَةً أُخْرَىٰ'));
       }
 
       let sent = 0;
@@ -299,10 +328,10 @@ module.exports = {
         if (sent >= count || sent + 10 < items.indexOf(it)) break;
         try {
           const buffer = await getBuffer(it.img, MAX_IMAGE_BYTES);
-          if (buffer.length < 1000) continue;
+          if (!looksLikeImage(buffer)) continue;
           await sock.sendMessage(jid, {
             image: buffer,
-            caption: `📸 صورة ${sent + 1}/${count} — "${query}"\n🔗 ${it.page || it.img}`
+            caption: `${LINE}\n📸 *صورة ${sent + 1}/${count}* ${DOT} "${query}"\n🔗 ${it.page || it.img}\n${FOOT}`
           }, { quoted: msg });
           sent++;
         } catch (e) {
@@ -312,14 +341,14 @@ module.exports = {
 
       if (!sent) {
         await react('❌');
-        return reply('❌ لقيت نتايج بس معرفتش أنزّل أي صورة.');
+        return reply(wrap('❌ *تَعَذَّرَ ٱلتَّنْزِيل*', '❯ وَجَدْتُ نَتَائِج\n❯ لٰكِنْ لَمْ أَسْتَطِعْ تَنْزِيلَ صُورَة'));
       }
       return react('✅');
 
     } catch (err) {
       console.error('[تنزيل] خطأ:', err);
       await react('❌');
-      return reply('❌ حدث خطأ أثناء التنزيل.');
+      return reply(wrap('❌ *خَطَأٌ فِي ٱلتَّنْزِيل*', '❯ حَدَثَ خَطَأٌ أَثْنَاءَ ٱلتَّنْفِيذ\n❯ جَرِّبْ مَرَّةً أُخْرَىٰ'));
     }
   }
 };
