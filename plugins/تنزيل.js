@@ -19,8 +19,8 @@ const MAX_IMAGES = 10;
 const MAX_VIDEOS = 5;
 const DEFAULT_COUNT = 3;
 const MAX_CANDIDATES = 15;                    // أقصى عدد Pins نجرّبها في بحث الفيديو
-const MAX_VIDEO_BYTES = 16 * 1024 * 1024;     // حد واتساب للفيديو
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024;     // حد واتساب للصورة
+const MAX_VIDEO_BYTES = 60 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
 const SEARCH_BUDGET_MS = 120000;              // أقصى وقت لبحث الفيديو
 const BIN_DIR = process.env.YTDLP_DIR || path.join(os.tmpdir(), 'ytdlp-bin');
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
@@ -43,13 +43,6 @@ const wrap = (title, body) => `${HEAD(title)}\n\n${body}\n\n${FOOT}`;
 
 const norm = s => String(s || '').toLowerCase().replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي').trim();
 const shuffle = arr => { const a = [...arr]; for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
-
-// نتأكد إن اللي نزلناه صورة فعلاً مش صفحة خطأ
-function looksLikeImage(b) {
-  if (!b || b.length < 1000) return false;
-  const h4 = b.subarray(0, 4).toString('latin1');
-  return (b[0] === 0xFF && b[1] === 0xD8) || (b[0] === 0x89 && h4.slice(1, 4) === 'PNG') || h4 === 'RIFF' || h4.slice(0, 3) === 'GIF';
-}
 
 /* ================= أدوات الشبكة ================= */
 async function getHtml(url) {
@@ -74,6 +67,28 @@ function findVideoUrl(html) {
   const all = text.match(/https?:\/\/v\d*\.pinimg\.com\/videos\/[^"'\\\s<>]+?\.mp4/gi) || [];
   if (!all.length) return null;
   return all.find(u => /720p|1080p|expMp4/i.test(u)) || all[0];
+}
+
+function findVideoUrls(html) {
+  const text = html.replace(/\\u002F/g, '/').replace(/\\\//g, '/');
+  return [...new Set(text.match(/https?:\/\/v\d*\.pinimg\.com\/videos\/[^"'\\\s<>]+?\.mp4/gi) || [])];
+}
+
+// لو فيديو معيّن كبير على واتساب، نجيب نسخة أصغر من نفس الصفحة
+async function smallerVideo(pinUrl, maxBytes) {
+  try {
+    const { html } = await getHtml(pinUrl);
+    const urls = findVideoUrls(html);
+    for (const u of urls) {
+      try {
+        const b = await getBuffer(u, Math.max(512 * 1024, maxBytes - 1));
+        if (b.length > 5000 && b.length < maxBytes) return b;
+      } catch (e) { /* كبير، جرّب اللي بعده */ }
+    }
+  } catch (e) {
+    console.error('[تنزيل] تعذّر جلب نسخة أصغر:', e.message);
+  }
+  return null;
 }
 
 function findImageUrl(html) {
@@ -116,7 +131,7 @@ async function ytDlpVideo(url) {
   const prefix = `pin_${crypto.randomBytes(5).toString('hex')}`;
   const tpl = path.join(os.tmpdir(), `${prefix}.%(ext)s`);
   try {
-    await execFileAsync(bin, ['-f', 'best[ext=mp4]/best', '--no-playlist', '--no-warnings', '--max-filesize', '16M', '-o', tpl, url],
+    await execFileAsync(bin, ['-f', 'best[ext=mp4]/best', '--no-playlist', '--no-warnings', '--max-filesize', '60M', '-o', tpl, url],
       { timeout: 180000, maxBuffer: 16 * 1024 * 1024 });
   } catch (e) {
     throw new Error('YTDLP_FAIL:' + String(e.stderr || e.message || '').slice(-200));
@@ -159,7 +174,7 @@ async function resolvePin(pinUrl, { videoOnly = false, allowYtDlp = false } = {}
       for (const u of [toOriginal(img), img]) {
         try {
           const buffer = await getBuffer(u, MAX_IMAGE_BYTES);
-          if (looksLikeImage(buffer)) return { type: 'image', buffer, link };
+          if (buffer.length > 1000) return { type: 'image', buffer, link };
         } catch (e) { /* جرّب اللي بعده */ }
       }
     }
@@ -255,8 +270,25 @@ module.exports = {
           return reply(wrap('❌ *ٱلرَّابِطُ لَمْ يُفْتَحْ*', '❯ مَا فِيهِ فِيدْيُو وَلَا صُورَة\n❯ تَأَكَّدْ أَنَّهُ Pin عَامّ'));
         }
         const caption = `${LINE}\n${r.type === 'video' ? '🎬 *Pinterest*' : '📸 *Pinterest*'}\n🔗 ${r.link}\n${FOOT}`;
-        if (r.type === 'video') await sock.sendMessage(jid, { video: r.buffer, mimetype: 'video/mp4', caption }, { quoted: msg });
-        else await sock.sendMessage(jid, { image: r.buffer, caption }, { quoted: msg });
+
+        if (r.type === 'video') {
+          try {
+            await sock.sendMessage(jid, { video: r.buffer, mimetype: 'video/mp4', caption }, { quoted: msg });
+            return react('✅');
+          } catch (e) {
+            console.error('[تنزيل] فشل إرسال الفيديو بالجودة الأصلية:', e.message);
+            // نجرب نسخة أصغر من نفس الصفحة بدل ما الطلب يضيع
+            const smaller = await smallerVideo(r.link, 16 * 1024 * 1024);
+            if (smaller) {
+              await sock.sendMessage(jid, { video: smaller, mimetype: 'video/mp4', caption }, { quoted: msg });
+              return react('✅');
+            }
+            await react('❌');
+            return reply(wrap('❌ *ٱلْفِيدْيُو كَبِير*', '❯ وَاتْسَابُ رَفَضَ ٱلْحَجْمَ\n❯ جَرِّبْ رَابِطًا آخَرَ أَوْ جَوْدَةً أَقَلّ'));
+          }
+        }
+
+        await sock.sendMessage(jid, { image: r.buffer, caption }, { quoted: msg });
         return react('✅');
       }
 
@@ -328,7 +360,7 @@ module.exports = {
         if (sent >= count || sent + 10 < items.indexOf(it)) break;
         try {
           const buffer = await getBuffer(it.img, MAX_IMAGE_BYTES);
-          if (!looksLikeImage(buffer)) continue;
+          if (buffer.length < 1000) continue;
           await sock.sendMessage(jid, {
             image: buffer,
             caption: `${LINE}\n📸 *صورة ${sent + 1}/${count}* ${DOT} "${query}"\n🔗 ${it.page || it.img}\n${FOOT}`
